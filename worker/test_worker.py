@@ -36,6 +36,44 @@ check("0 diar: chyba přiřazení → prostý text",
       w.speaker_text("r", [(0.0, 1.0, "A"), (2.0, 3.0, "B")], [{"start": 0.0, "speaker": "S"}]) == "A\nB")
 check("0 diar: timeout se stropem", w.diar_timeout(60) == 300 and w.diar_timeout(2000) == 1000
       and w.diar_timeout(7200) == 1800, [w.diar_timeout(d) for d in (60, 2000, 7200)])
+
+import voice_match as vm  # noqa: E402
+_A, _B = [1, 0, 0, 0], [0, 1, 0, 0]
+_P = {"Osoba A": [{"emb": _A}], "Osoba B": [{"emb": _B}]}
+
+
+def _m(cands, prof=_P):
+    return vm.match_speakers(vm.score_table(cands, prof))
+
+
+r = _m({"S0": [1, .2, 0, 0], "S1": [.2, 1, 0, 0]})
+check("0 hlasy: jasná shoda", {k: v[0] for k, v in r.items()} == {"S0": "Osoba A", "S1": "Osoba B"}
+      and all(round(v[1], 2) == 0.98 for v in r.values()), r)
+r = _m({"S0": [1, 1, 1, 1]})
+check("0 hlasy: pod prahem", r == {}, r)
+r = _m({"S0": [1, .9, 0, 0]})
+check("0 hlasy: malý náskok v řádku", r == {}, r)
+r = _m({"S0": [1, .2, 0, 0]}, {"Osoba A": [{"emb": _A}]})
+check("0 hlasy: jediný profil", list(r) == ["S0"] and r["S0"][0] == "Osoba A", r)
+r = _m({"S0": [1, 0, .6, 0], "S1": [1, 0, .7, 0]})
+check("0 hlasy: sloupcový konflikt", r == {}, r)
+r = _m({"S0": [1, .05, 0, 0], "S1": [1, 0, .9, 0]})
+check("0 hlasy: sloupec s jasným vítězem", list(r) == ["S0"] and r["S0"][0] == "Osoba A", r)
+t = vm.score_table({"S0": [0, 0, 1, 0]}, {"Osoba A": [{"emb": _A}, {"emb": [0, 0, 1, 0]}]})
+check("0 hlasy: max přes vzorky", abs(t["S0"]["Osoba A"] - 1.0) < 1e-9, t)
+try:
+    t = vm.score_table({"S0": _A}, {"Osoba A": [], "Osoba B": [{"emb": _B}]})
+    ok = "Osoba A" not in t["S0"]
+except Exception as e:  # noqa: BLE001
+    ok, t = False, e
+check("0 hlasy: prázdný profil a neplatný otisk", ok and vm.valid_emb([float("nan")] * 4) is False
+      and vm.valid_emb([0, 0, 0, 0]) is False and vm.valid_emb([]) is False and vm.valid_emb(None) is False, t)
+t = vm.score_table({"S0": _A}, {"Osoba A": [{"emb": [1, 0, 0]}], "Osoba B": [{"emb": _B}]})
+check("0 hlasy: jiná dimenze", "Osoba A" not in t["S0"] and "Osoba B" in t["S0"], t)
+_pr = {}
+s1 = vm.add_sample(_pr, "Osoba A", {"rid": "r1", "spk": "S0", "emb": _A, "speech_s": 30, "added": "x"})
+s2 = vm.add_sample(_pr, "Osoba A", {"rid": "r1", "spk": "S0", "emb": _A, "speech_s": 30, "added": "x"})
+check("0 hlasy: add_sample idempotentní", s1 is True and s2 is False and len(_pr["Osoba A"]) == 1, _pr)
 if sys.argv[1:] == ["unit"]:
     print(f"\nSOUHRN: {sum(results)}/{len(results)} PASS")
     sys.exit(0 if all(results) else 1)
