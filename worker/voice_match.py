@@ -32,6 +32,9 @@ def score_table(cands: dict[str, list[float]], profiles: dict[str, list[dict]]) 
     table: dict[str, dict[str, float]] = {}
     for spk, emb in cands.items():
         row: dict[str, float] = {}
+        if not valid_emb(emb):
+            table[spk] = row
+            continue
         for name, samples in profiles.items():
             scores = [cosine(emb, s["emb"]) for s in samples
                       if isinstance(s, dict) and valid_emb(s.get("emb")) and len(s["emb"]) == len(emb)]

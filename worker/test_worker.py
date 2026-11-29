@@ -70,6 +70,11 @@ check("0 hlasy: prázdný profil a neplatný otisk", ok and vm.valid_emb([float(
       and vm.valid_emb([0, 0, 0, 0]) is False and vm.valid_emb([]) is False and vm.valid_emb(None) is False, t)
 t = vm.score_table({"S0": _A}, {"Osoba A": [{"emb": [1, 0, 0]}], "Osoba B": [{"emb": _B}]})
 check("0 hlasy: jiná dimenze", "Osoba A" not in t["S0"] and "Osoba B" in t["S0"], t)
+try:
+    r = _m({"S0": [float("nan")] * 4, "S1": [None, 0, 0, 0], "S2": [1, .2, 0, 0]})
+except Exception as e:  # noqa: BLE001
+    r = e
+check("0 hlasy: neplatný kandidát", isinstance(r, dict) and list(r) == ["S2"] and r["S2"][0] == "Osoba A", r)
 _pr = {}
 s1 = vm.add_sample(_pr, "Osoba A", {"rid": "r1", "spk": "S0", "emb": _A, "speech_s": 30, "added": "x"})
 s2 = vm.add_sample(_pr, "Osoba A", {"rid": "r1", "spk": "S0", "emb": _A, "speech_s": 30, "added": "x"})
