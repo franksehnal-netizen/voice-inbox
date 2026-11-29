@@ -28,6 +28,9 @@ def main() -> int:
     warnings.filterwarnings("ignore")
     import numpy as np
     import torch
+    if not torch.cuda.is_available():  # na CPU by to trvalo minuty → raději hned bez mluvčích
+        print("CUDA není k dispozici (ovladač/GPU?) – diarizace přeskočena", file=sys.stderr)
+        return 3
     from pyannote.audio import Pipeline
 
     # dekód přes ffmpeg do paměti – obchází torchcodec (na Windows bez FFmpeg DLL)
@@ -41,7 +44,7 @@ def main() -> int:
     if pipe is None:
         print("model se nenačetl (HF_TOKEN / přijatá licence?)", file=sys.stderr)
         return 1
-    pipe.to(torch.device("cuda" if torch.cuda.is_available() else "cpu"))
+    pipe.to(torch.device("cuda"))
     out = pipe({"waveform": wav, "sample_rate": SR})
     turns = [{"start": round(s.start, 2), "end": round(s.end, 2), "speaker": spk}
              for s, _, spk in out.exclusive_speaker_diarization.itertracks(yield_label=True)]

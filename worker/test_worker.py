@@ -32,6 +32,10 @@ check("0 diar: segment přes změnu → větší překryv", "**Mluvčí 2** (0:0
 check("0 diar: 1 mluvčí → prostý text", w.assign_speakers([(0.0, 1.0, "A"), (2.0, 3.0, "B")], T[:1]) == "A\nB")
 check("0 diar: bez úseků → prostý text", w.assign_speakers([(0.0, 1.0, "A"), (1.0, 2.0, "  ")], []) == "A")
 check("0 diar: count_speakers", w.count_speakers(out) == 2 and w.count_speakers("A\nB") == 0)
+check("0 diar: chyba přiřazení → prostý text",
+      w.speaker_text("r", [(0.0, 1.0, "A"), (2.0, 3.0, "B")], [{"start": 0.0, "speaker": "S"}]) == "A\nB")
+check("0 diar: timeout se stropem", w.diar_timeout(60) == 300 and w.diar_timeout(2000) == 1000
+      and w.diar_timeout(7200) == 1800, [w.diar_timeout(d) for d in (60, 2000, 7200)])
 if sys.argv[1:] == ["unit"]:
     print(f"\nSOUHRN: {sum(results)}/{len(results)} PASS")
     sys.exit(0 if all(results) else 1)
@@ -279,6 +283,14 @@ lg = worker_log(VOICE_INBOX_FAKE_SEGMENTS=segs, VOICE_INBOX_DIAR_PY=sys.executab
 check("15 diar rc≠0: poznámka bez mluvčích + warning s rc",
       state()["20261129-090400"]["status"] == "archived" and "speakers:" not in note_of("20261129-090400").read_text("utf-8")
       and "diarizace selhala" in lg and "rc=" in lg, lg)
+put(long, "20261129-090500.m4a")  # ticho ≥ 60 s: bez textu se nediarizuje
+lg = worker_log(VOICE_INBOX_FAKE_SEGMENTS="[]", VOICE_INBOX_FAKE_DIAR="FAIL")
+check("15 diar: bez textu se nediarizuje", state()["20261129-090500"]["status"] == "archived"
+      and "diarizace" not in lg and state()["20261129-090500"].get("diarize_s") is None, (lg, state()["20261129-090500"]))
+turns3 = json.dumps(json.loads(turns) + [{"start": 50, "end": 55, "speaker": "SPEAKER_02"}])
+put(long, "20261129-090600.m4a")
+lg = worker_log(VOICE_INBOX_FAKE_SEGMENTS=segs, VOICE_INBOX_FAKE_DIAR=turns3)
+check("15 diar: log s počtem z pyannote", "diarizace 2 mluvčí (pyannote 3)" in lg, lg)
 DIAR_PY = Path(os.environ["LOCALAPPDATA"]) / "voice_inbox" / "diar-venv" / "Scripts" / "python.exe"
 r = subprocess.run([str(DIAR_PY), "-c", "import sys; sys.path.insert(0, sys.argv[1]); import diarize; "
                     "from pyannote.audio.telemetry.metrics import is_metrics_enabled; import huggingface_hub.constants as c; "
@@ -287,6 +299,9 @@ r = subprocess.run([str(DIAR_PY), "-c", "import sys; sys.path.insert(0, sys.argv
                                                        if k not in ("PYANNOTE_METRICS_ENABLED", "HF_HUB_OFFLINE")})
 check("15 diar: bez telemetrie pyannote a offline HF", r.stdout.strip().splitlines()[-1:] == ["False True"],
       (r.returncode, r.stdout[-200:], r.stderr[-500:]))
+r = subprocess.run([str(DIAR_PY), str(Path(w.__file__).with_name("diarize.py")), str(ROOT / "neni.m4a")],
+                   capture_output=True, text=True, env=dict(os.environ, CUDA_VISIBLE_DEVICES="-1"))
+check("15 diar: bez CUDA hned exit≠0", r.returncode != 0 and "CUDA" in r.stderr, (r.returncode, r.stderr[-300:]))
 saved = os.environ.pop("HF_TOKEN", None)
 check("15 diar: token z registru", bool(w.hf_token()))
 if saved is not None:

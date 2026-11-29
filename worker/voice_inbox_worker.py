@@ -42,6 +42,7 @@ AUDIO_RE = re.compile(r"^(\d{8}-\d{6})(-[a-z0-9]{1,8})?\.(m4a|mp4|aac|wav|mp3|we
 MIN_AGE_S = 20          # soubor musí být aspoň tak dlouho beze změny (dosync z Drive)
 MAX_ATTEMPTS = 3
 DIAR_MIN_S = 60         # diarizace mluvčích jen u nahrávek aspoň takhle dlouhých
+DIAR_TIMEOUT_MAX_S = 1800
 SUMMARY_BACKOFF_MIN = [10, 60, 360, 1440, 1440]   # čekání po n-tém neúspěšném shrnutí (výpadek, limit předplatného)
 MAX_SUMMARY_ATTEMPTS = len(SUMMARY_BACKOFF_MIN) + 1
 PENDING_MARK = "_Čeká na shrnutí._"   # dokud je v poznámce, worker ji smí přepsat/přesunout (Frank ji needitoval)
@@ -222,6 +223,10 @@ def hf_token() -> str | None:
         return None
 
 
+def diar_timeout(duration: float) -> float:
+    return min(DIAR_TIMEOUT_MAX_S, max(300, 0.5 * duration))
+
+
 def diarize(path: Path, duration: float) -> list[dict] | None:
     """Úseky mluvčích z diarize.py v diar-venv. None = přeskočeno/selhalo → přepis bez mluvčích."""
     if duration < DIAR_MIN_S:
@@ -238,7 +243,7 @@ def diarize(path: Path, duration: float) -> list[dict] | None:
             if not py.exists() or not token:
                 raise RuntimeError(f"chybí {'diar-venv' if not py.exists() else 'HF_TOKEN'}")
             r = subprocess.run([str(py), str(Path(__file__).with_name("diarize.py")), str(path)],
-                               capture_output=True, timeout=max(300, 0.5 * duration), creationflags=NO_WINDOW,
+                               capture_output=True, timeout=diar_timeout(duration), creationflags=NO_WINDOW,
                                env=dict(os.environ, HF_TOKEN=token), stdin=subprocess.DEVNULL)
             if r.returncode != 0:
                 raise RuntimeError(f"rc={r.returncode} " + r.stderr.decode("utf-8", "replace").strip()[-300:])
@@ -286,6 +291,15 @@ def assign_speakers(segments: list[tuple[float, float, str]], turns: list[dict])
         else:
             replicas.append([s, names[spk], [t]])
     return "\n\n".join(f"**Mluvčí {n}** ({fmt_dur(s)}): {' '.join(ts)}" for s, n, ts in replicas)
+
+
+def speaker_text(rid: str, segments: list[tuple[float, float, str]], turns: list[dict] | None) -> str:
+    """assign_speakers, který nikdy neblokuje poznámku: při chybě prostý přepis + varování."""
+    try:
+        return assign_speakers(segments, turns or [])
+    except Exception as e:  # noqa: BLE001
+        log.warning("%s: přiřazení mluvčích selhalo, přepis bez mluvčích: %s: %s", rid, type(e).__name__, str(e)[:300])
+        return assign_speakers(segments, [])
 
 
 def count_speakers(transcript: str) -> int:
@@ -513,11 +527,12 @@ def process(src: Path, rid: str, st: State, a: argparse.Namespace, tmpdir: Path,
             tr_s = round(time.time() - t, 1)
             log.info("%s: přepsáno (%d segmentů, %.1f s)", rid, len(segs), tr_s)
             t = time.time()
-            turns = diarize(local, dur)
-            text = assign_speakers(segs, turns or [])
+            turns = diarize(local, dur) if any(s[2].strip() for s in segs) else None
+            text = speaker_text(rid, segs, turns)
             speakers = count_speakers(text)
             if turns is not None:
-                log.info("%s: diarizace %d mluvčí, %.1f s", rid, max(speakers, 1), time.time() - t)
+                log.info("%s: diarizace %d mluvčí (pyannote %d), %.1f s", rid, max(speakers, 1),
+                         len({u["speaker"] for u in turns}), time.time() - t)
             atomic_write(Path(a.state_dir) / "transcripts" / f"{rid}.txt", text)
             st.set(rid, status="transcribed", src=src.name, duration=dur, chars=len(text), attempts=0,
                    transcribe_s=tr_s, speakers=speakers,
