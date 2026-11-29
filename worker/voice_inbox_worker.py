@@ -303,7 +303,7 @@ def speaker_text(rid: str, segments: list[tuple[float, float, str]], turns: list
 
 
 def count_speakers(transcript: str) -> int:
-    return len(set(re.findall(r"^\*\*Mluvčí (\d+)\*\*", transcript, re.M)))
+    return len(set(re.findall(r"^\*\*(.+?)\*\* \((?:\d+:)?\d+:\d\d\):", transcript, re.M)))
 
 
 def find_note(vault: Path, rid: str, exclude: Path | None = None) -> Path | None:

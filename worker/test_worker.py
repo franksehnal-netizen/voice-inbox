@@ -79,6 +79,42 @@ _pr = {}
 s1 = vm.add_sample(_pr, "Osoba A", {"rid": "r1", "spk": "S0", "emb": _A, "speech_s": 30, "added": "x"})
 s2 = vm.add_sample(_pr, "Osoba A", {"rid": "r1", "spk": "S0", "emb": _A, "speech_s": 30, "added": "x"})
 check("0 hlasy: add_sample idempotentní", s1 is True and s2 is False and len(_pr["Osoba A"]) == 1, _pr)
+_N = ('---\ntitle: "Mluvčí 2 a Osoba C"\nvoices: ["Mluvčí 1", "Mluvčí 2"]\n---\n\n## Shrnutí\n\n'
+      'Mluvčí 2 navrhla cenu, s Mluvčím 2 souhlasí Mluvčí 20.\n\n## Úkoly\n\n- [ ] Zavolat Mluvčí 2\n\n'
+      '## Přepis\n\n**Mluvčí 1** (0:00): Ahoj.\n\n**Mluvčí 2** (0:05): Čau.\n')
+_nt, _nw = vm.relabel_note(_N, "Mluvčí 2", "Osoba B")
+check("0 relabel: Mluvčí N", 'title: "Mluvčí 2 a Osoba C"' in _nt and "Osoba B navrhla cenu" in _nt
+      and "Zavolat Osoba B" in _nt and "Mluvčí 20" in _nt and "**Osoba B** (0:05)" in _nt
+      and any("s Mluvčím 2" in x for x in _nw), (_nt, _nw))
+_jt = ('---\ntitle: "x"\n---\n\n## Shrnutí\n\nOsoba C říkal, že Osoba A pošle fakturu.\n\n## Přepis\n\n'
+       '**Osoba A** (0:00): Ahoj.\n')
+_nt, _nw = vm.relabel_note(_jt, "Osoba A", "Osoba C")
+check("0 relabel: oprava jména", "**Osoba C** (0:00): Ahoj." in _nt and "**Osoba A**" not in _nt
+      and "Osoba C říkal, že Osoba A pošle fakturu." in _nt
+      and any("Osoba A pošle fakturu" in x for x in _nw), (_nt, _nw))
+_nt, _nw = vm.relabel_note(_N.replace("\n", "\r\n"), "Mluvčí 2", "Osoba B")
+check("0 relabel: CRLF", 'title: "Mluvčí 2 a Osoba C"' in _nt and "Osoba B navrhla cenu" in _nt
+      and "**Osoba B** (0:05)" in _nt and "\r\n" in _nt and "\n" not in _nt.replace("\r\n", "")
+      and any("s Mluvčím 2" in x for x in _nw), (_nt, _nw))
+_nt, _nw = vm.relabel_note("**Mluvčí 1** (0:00): Ahoj.\n", "Mluvčí 1", "Osoba A")
+check("0 relabel: bez frontmatteru", _nt == "**Osoba A** (0:00): Ahoj.\n" and _nw == [], (_nt, _nw))
+_vt = vm.set_voices_frontmatter(_N, ["Osoba A 0.97", "Mluvčí 2"])
+_bare = '---\ntitle: "x"\nspeakers: 2\nduration: 5\n---\n\nTělo\n'
+_ins = vm.set_voices_frontmatter(_bare, ["Osoba A"])
+_del = vm.set_voices_frontmatter(_N, [])
+check("0 voices: frontmatter", 'voices: ["Osoba A 0.97", "Mluvčí 2"]\n---' in _vt and _vt.count("voices:") == 1
+      and _ins == '---\ntitle: "x"\nspeakers: 2\nvoices: ["Osoba A"]\nduration: 5\n---\n\nTělo\n'
+      and "voices:" not in _del and _del.endswith(_N.split("---\n", 2)[2]), (_vt, _ins, _del))
+_sp = {"S1": {"emb": [1], "speech_s": 9, "label": "Osoba B", "score": 0.97, "manual": False, "first_s": 20.0},
+       "S0": {"emb": [1], "speech_s": 9, "label": "Osoba A", "score": 0.5, "manual": True, "first_s": 5.0},
+       "S2": {"emb": [1], "speech_s": 9, "label": None, "score": None, "manual": False},
+       "S3": {"emb": [1], "speech_s": 9, "label": "Mluvčí 3", "score": None, "manual": False, "first_s": 30.0}}
+check("0 voices: field", vm.voices_field(_sp) == ["Osoba A (potvrzeno)", "Osoba B 0.97", "Mluvčí 3"]
+      and vm.voices_field({"S0": {"label": "Mluvčí 1", "score": None, "manual": False, "first_s": 0}}) == []
+      and vm.voices_field({"S0": {"label": "Osoba A", "score": 0.95, "manual": False, "first_s": 0}}) == ["Osoba A 0.95"],
+      vm.voices_field(_sp))
+check("0 count_speakers: jména a hodiny",
+      w.count_speakers("**Osoba A** (0:00): x\n\n**Mluvčí 2** (1:02:05): y") == 2)
 if sys.argv[1:] == ["unit"]:
     print(f"\nSOUHRN: {sum(results)}/{len(results)} PASS")
     sys.exit(0 if all(results) else 1)

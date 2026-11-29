@@ -1,5 +1,7 @@
 """Porovnání otisků mluvčích (pyannote embeddingy) s profily hlasů. Jen stdlib (běží pod systémovým Pythonem)."""
+import json
 import math
+import re
 
 MATCH_MIN = 0.70      # minimální cosine nejlepší osoby
 MATCH_MARGIN = 0.10   # minimální náskok před druhou osobou / druhým mluvčím
@@ -73,3 +75,67 @@ def add_sample(profiles: dict, name: str, sample: dict) -> bool:
         return False
     lst.append(sample)
     return True
+
+
+_HEADER = re.compile(r"^\*\*(.+?)\*\* \((?:\d+:)?\d+:\d\d\):")
+_GENERIC = re.compile(r"Mluvčí (\d+)")
+
+
+def voices_field(speakers: dict[str, dict]) -> list[str]:
+    """Hodnoty pro `voices:` z embeddings/<rid>.json["speakers"], podle prvního výskytu; duchové (label None) pryč."""
+    recs = sorted((r for r in speakers.values() if r.get("label") is not None), key=lambda r: r.get("first_s", 0))
+    if len(recs) == 1 and recs[0].get("score") is None and not recs[0].get("manual"):
+        return []
+    out = []
+    for r in recs:
+        if r.get("manual"):
+            out.append(f"{r['label']} (potvrzeno)")
+        elif r.get("score") is not None:
+            out.append(f"{r['label']} {r['score']:.2f}")
+        else:
+            out.append(r["label"])
+    return out
+
+
+def _split_frontmatter(text: str) -> tuple[str, str]:
+    m = re.match(r"---\r?\n.*?\r?\n---\r?\n", text, re.S)
+    return (text[:m.end()], text[m.end():]) if m else ("", text)
+
+
+def relabel_note(text: str, old: str, new: str) -> tuple[str, list[str]]:
+    """Přejmenuje mluvčího v těle poznámky (frontmatter nechá). Vrací text a řádky k ruční kontrole."""
+    fm, body = _split_frontmatter(text)
+    body = body.replace(f"**{old}** (", f"**{new}** (")
+    generic = _GENERIC.fullmatch(old)
+    if generic:
+        n = generic.group(1)
+        body = re.sub(rf"(?<![\w*])Mluvčí {n}(?!\d)", new, body)
+        left = re.compile(rf"(?i)\bmluvč\w*\s+{n}(?!\d)")
+    else:
+        left = re.compile(rf"(?<!\w){re.escape(old)}(?!\w)")
+    warn = []
+    for line in body.splitlines():
+        h = _HEADER.match(line)
+        if left.search(line[h.end():] if h else line):
+            warn.append(line)
+    return fm + body, warn
+
+
+def set_voices_frontmatter(text: str, voices: list[str]) -> str:
+    """Nahradí/vloží/odstraní řádek `voices:` ve frontmatteru; zbytek beze změny."""
+    lines = text.splitlines(keepends=True)
+    if not lines or lines[0].rstrip("\r\n") != "---":
+        return text
+    end = next((i for i in range(1, len(lines)) if lines[i].rstrip("\r\n") == "---"), None)
+    if end is None:
+        return text
+    eol = "\r\n" if lines[0].endswith("\r\n") else "\n"
+    new = [f"voices: {json.dumps(voices, ensure_ascii=False)}{eol}"] if voices else []
+    idx = next((i for i in range(1, end) if lines[i].startswith("voices:")), None)
+    if idx is not None:
+        lines[idx:idx + 1] = new
+    elif new:
+        pos = next((i + 1 for key in ("speakers:", "duration:") for i in range(1, end)
+                    if lines[i].startswith(key)), end)
+        lines[pos:pos] = new
+    return "".join(lines)
