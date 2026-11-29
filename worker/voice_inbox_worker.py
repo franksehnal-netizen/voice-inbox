@@ -213,6 +213,39 @@ def fmt_dur(sec: float) -> str:
     return f"{sec // 3600}:{sec // 60 % 60:02d}:{sec % 60:02d}" if sec >= 3600 else f"{sec // 60}:{sec % 60:02d}"
 
 
+def _speaker_of(start: float, end: float, turns: list[dict]) -> str:
+    """Mluvčí s největším časovým překryvem; bez překryvu nejbližší úsek ke středu segmentu."""
+    best = max(turns, key=lambda t: min(end, t["end"]) - max(start, t["start"]))
+    if min(end, best["end"]) - max(start, best["start"]) > 0:
+        return best["speaker"]
+    mid = (start + end) / 2
+    return min(turns, key=lambda t: max(t["start"] - mid, mid - t["end"], 0))["speaker"]
+
+
+def assign_speakers(segments: list[tuple[float, float, str]], turns: list[dict]) -> str:
+    """Segmenty whisperu + úseky diarizace → text přepisu; repliky `**Mluvčí N** (m:ss): …` jen při ≥ 2 mluvčích."""
+    segs = sorted((s, e, t.strip()) for s, e, t in segments if t.strip())
+    if not turns:
+        return "\n".join(t for _, _, t in segs)
+    labeled = [(s, _speaker_of(s, e, turns), t) for s, e, t in segs]
+    names: dict[str, int] = {}
+    for _, spk, _ in labeled:
+        names.setdefault(spk, len(names) + 1)
+    if len(names) < 2:
+        return "\n".join(t for _, _, t in segs)
+    replicas: list[list] = []  # [start, číslo mluvčího, [texty]]
+    for s, spk, t in labeled:
+        if replicas and replicas[-1][1] == names[spk]:
+            replicas[-1][2].append(t)
+        else:
+            replicas.append([s, names[spk], [t]])
+    return "\n\n".join(f"**Mluvčí {n}** ({fmt_dur(s)}): {' '.join(ts)}" for s, n, ts in replicas)
+
+
+def count_speakers(transcript: str) -> int:
+    return len(set(re.findall(r"^\*\*Mluvčí (\d+)\*\*", transcript, re.M)))
+
+
 def find_note(vault: Path, rid: str, exclude: Path | None = None) -> Path | None:
     """Poznámka k nahrávce se hledá podle recording_id ve frontmatteru (slug a složka nejsou předem známé)."""
     t = rid_time(rid)

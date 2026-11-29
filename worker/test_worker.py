@@ -16,6 +16,27 @@ def check(name, cond, detail=""):
     print(("PASS " if cond else "FAIL ") + name + ("" if cond else f"  [{detail}]"), flush=True)
 
 
+# ---------- 0) jednotkové testy čistých funkcí (bez GPU; `python test_worker.py unit` = jen tyto) ----------
+sys.path.insert(0, str(Path(WORKER).parent))
+import voice_inbox_worker as w  # noqa: E402
+
+T = [{"start": 0.0, "end": 5.0, "speaker": "SPEAKER_01"}, {"start": 5.5, "end": 9.0, "speaker": "SPEAKER_00"},
+     {"start": 9.5, "end": 70.0, "speaker": "SPEAKER_01"}]
+out = w.assign_speakers([(0.2, 2.0, "Ahoj."), (2.1, 4.8, "Jak se máš?"), (5.6, 8.9, "Dobře."), (61.0, 65.0, "Tak čau.")], T)
+check("0 diar: repliky + přečíslování", out == "**Mluvčí 1** (0:00): Ahoj. Jak se máš?\n\n**Mluvčí 2** (0:06): Dobře."
+      "\n\n**Mluvčí 1** (1:01): Tak čau.", out)
+o = w.assign_speakers([(0.0, 1.0, "A"), (5.2, 5.5, "B"), (6.0, 8.0, "C")], T)
+check("0 diar: mezera → nejbližší mluvčí", o.startswith("**Mluvčí 1** (0:00): A\n\n**Mluvčí 2** (0:05): B C"), o)
+o = w.assign_speakers([(4.0, 8.0, "X"), (0.0, 1.0, "A")], T)
+check("0 diar: segment přes změnu → větší překryv", "**Mluvčí 2** (0:04): X" in o, o)
+check("0 diar: 1 mluvčí → prostý text", w.assign_speakers([(0.0, 1.0, "A"), (2.0, 3.0, "B")], T[:1]) == "A\nB")
+check("0 diar: bez úseků → prostý text", w.assign_speakers([(0.0, 1.0, "A"), (1.0, 2.0, "  ")], []) == "A")
+check("0 diar: count_speakers", w.count_speakers(out) == 2 and w.count_speakers("A\nB") == 0)
+if sys.argv[1:] == ["unit"]:
+    print(f"\nSOUHRN: {sum(results)}/{len(results)} PASS")
+    sys.exit(0 if all(results) else 1)
+
+
 WIKI = Path(r"G:\My Drive\Obsidian\Obsidian_Fanda\wiki")
 
 
