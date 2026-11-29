@@ -228,6 +228,7 @@ def cmd_assign(a: argparse.Namespace) -> str:
         kept = [s for s in profiles[other] if (s.get("rid"), s.get("spk")) != key]
         if len(kept) != len(profiles[other]):
             changed = True
+            warn(f"removed-sample {other}")
             if kept:
                 profiles[other] = kept
             else:

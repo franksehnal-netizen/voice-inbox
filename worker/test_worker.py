@@ -580,6 +580,19 @@ r, last = voices("assign", "20261129-110100", "Osoba C", "--label", "mluvčí 2"
 check("17 assign: unknown-label", last == "VOICES_FAIL unknown-label" and "Osoba A" in r.stdout
       and "Osoba B" in r.stdout and "VOICES_WARN" in r.stdout, r.stdout)
 
+put(long, "20261129-120300.m4a")  # oprava záměny: vzorek (rid, spk) přejde od Osoby B k Osobě C
+worker(env=diar_env({"SPEAKER_00": [1, .2, 0, 0], "SPEAKER_01": [0, 1, 0, -1.2]}), voices=VOICES)  # k Osobě B 0,64 → worker ji nepozná
+r, last = voices("assign", "20261129-120300", "Osoba B", "--label", "Mluvčí 2", "--force")
+ok1 = last.startswith("VOICES_OK") and len(prof("Osoba B")) == 3
+r, last = voices("assign", "20261129-120300", "Osoba C", "--label", "Osoba B", "--force")
+check("17 assign: oprava záměny přesune vzorek", ok1 and last.startswith("VOICES_OK")
+      and "VOICES_WARN removed-sample Osoba B" in r.stdout and len(prof("Osoba B")) == 2
+      and not any(s["rid"] == "20261129-120300" for s in prof("Osoba B"))
+      and [s["rid"] for s in prof("Osoba C")] == ["20261129-120300"], (r.stdout, r.stderr[-300:]))
+voices("forget", "Osoba C", "20261129-120300")  # úklid: Osoba C ve voices.json nezůstane
+check("17 assign: úklid po opravě záměny", "Osoba C" not in json.loads(VOICES.read_text("utf-8"))
+      and len(prof("Osoba B")) == 2)
+
 r, last = voices("list")
 check("17 list", last.startswith("VOICES_OK") and re.search(r"^Osoba A: \d+ vzork", r.stdout, re.M)
       and re.search(r"^Osoba B: 2 vzork", r.stdout, re.M) and re.search(r"^matice.*\n\s*Osoba A\s", r.stdout, re.M),
