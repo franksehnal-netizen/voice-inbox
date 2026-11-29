@@ -1,7 +1,8 @@
 """Diarizace mluvčích (pyannote) – běží v samostatném venv diar-venv, worker ho volá jako podproces.
 
 Použití: diarize.py <audio>
-stdout: JSON [{"start": s, "end": s, "speaker": "SPEAKER_00"}, …] (exclusive – bez překryvů), exit 0.
+stdout: JSON {"turns": [{"start": s, "end": s, "speaker": "SPEAKER_00"}, …] (exclusive – bez překryvů),
+        "embeddings": {"SPEAKER_00": [256 čísel], …}} (neplatné vektory vynechány), exit 0.
 Chyba: exit ≠ 0, popis na stderr. Potřebuje HF_TOKEN (gated model pyannote/speaker-diarization-community-1).
 Instalace venv: viz diar_requirements.txt.
 """
@@ -48,7 +49,13 @@ def main() -> int:
     out = pipe({"waveform": wav, "sample_rate": SR})
     turns = [{"start": round(s.start, 2), "end": round(s.end, 2), "speaker": spk}
              for s, _, spk in out.exclusive_speaker_diarization.itertracks(yield_label=True)]
-    print(json.dumps(turns))
+    embs = {}
+    emb = getattr(out, "speaker_embeddings", None)
+    if emb is not None:
+        for spk, vec in zip(out.speaker_diarization.labels(), np.asarray(emb, dtype=np.float64)):
+            if np.all(np.isfinite(vec)) and np.linalg.norm(vec) > 0:
+                embs[spk] = [round(float(x), 5) for x in vec]
+    print(json.dumps({"turns": turns, "embeddings": embs}))
     return 0
 
 

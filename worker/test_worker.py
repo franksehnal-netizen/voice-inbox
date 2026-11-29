@@ -115,6 +115,18 @@ check("0 voices: field", vm.voices_field(_sp) == ["Osoba A (potvrzeno)", "Osoba 
       vm.voices_field(_sp))
 check("0 count_speakers: jména a hodiny",
       w.count_speakers("**Osoba A** (0:00): x\n\n**Mluvčí 2** (1:02:05): y") == 2)
+_S = [(0.2, 2.0, "Ahoj."), (2.1, 4.8, "Jak se máš?"), (5.6, 8.9, "Dobře."), (61.0, 65.0, "Tak čau.")]
+o = w.assign_speakers(_S, T, {"SPEAKER_00": "Osoba B"})
+check("0 diar: jméno + číslo podle pořadí", o == "**Mluvčí 1** (0:00): Ahoj. Jak se máš?\n\n**Osoba B** (0:06): Dobře."
+      "\n\n**Mluvčí 1** (1:01): Tak čau.", o)
+_TG = T + [{"start": 70.0, "end": 80.0, "speaker": "SPEAKER_02"}]
+check("0 diar: duch bez textu", w.speaker_order(_S, _TG) == [("SPEAKER_01", 0.2), ("SPEAKER_00", 5.6)]
+      and w.assign_speakers(_S, _TG) == w.assign_speakers(_S, T), w.speaker_order(_S, _TG))
+sp = w.speech_seconds(_TG)
+check("0 diar: speech_seconds", set(sp) == {"SPEAKER_00", "SPEAKER_01", "SPEAKER_02"}
+      and abs(sp["SPEAKER_01"] - 65.5) < 1e-9 and abs(sp["SPEAKER_00"] - 3.5) < 1e-9 and abs(sp["SPEAKER_02"] - 10.0) < 1e-9, sp)
+check("0 diar: 1 mluvčí se jménem → prostý text",
+      w.assign_speakers([(0.0, 1.0, "A"), (2.0, 3.0, "B")], T[:1], {"SPEAKER_01": "Osoba A"}) == "A\nB")
 if sys.argv[1:] == ["unit"]:
     print(f"\nSOUHRN: {sum(results)}/{len(results)} PASS")
     sys.exit(0 if all(results) else 1)

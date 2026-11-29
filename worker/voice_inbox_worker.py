@@ -227,8 +227,8 @@ def diar_timeout(duration: float) -> float:
     return min(DIAR_TIMEOUT_MAX_S, max(300, 0.5 * duration))
 
 
-def diarize(path: Path, duration: float) -> list[dict] | None:
-    """Úseky mluvčích z diarize.py v diar-venv. None = přeskočeno/selhalo → přepis bez mluvčích."""
+def diarize(path: Path, duration: float) -> dict | None:
+    """{"turns": úseky, "embeddings": spk → vektor} z diarize.py v diar-venv. None = přeskočeno/selhalo → přepis bez mluvčích."""
     if duration < DIAR_MIN_S:
         return None
     fake = os.environ.get("VOICE_INBOX_FAKE_DIAR")
@@ -248,8 +248,12 @@ def diarize(path: Path, duration: float) -> list[dict] | None:
             if r.returncode != 0:
                 raise RuntimeError(f"rc={r.returncode} " + r.stderr.decode("utf-8", "replace").strip()[-300:])
             out = r.stdout.decode("utf-8").strip().splitlines()[-1]
-        turns = json.loads(out)
-        return [{"start": float(t["start"]), "end": float(t["end"]), "speaker": str(t["speaker"])} for t in turns]
+        data = json.loads(out)
+        if isinstance(data, list):  # starý formát: holý seznam úseků
+            data = {"turns": data}
+        turns = [{"start": float(t["start"]), "end": float(t["end"]), "speaker": str(t["speaker"])} for t in data["turns"]]
+        embs = {str(k): [float(x) for x in v] for k, v in (data.get("embeddings") or {}).items()}
+        return {"turns": turns, "embeddings": embs}
     except Exception as e:  # noqa: BLE001 – diarizace nikdy neblokuje poznámku
         log.warning("diarizace selhala, přepis bez mluvčích: %s: %s", type(e).__name__, str(e)[:300])
         return None
@@ -273,30 +277,50 @@ def _speaker_of(start: float, end: float, turns: list[dict]) -> str:
     return min(turns, key=lambda t: max(t["start"] - mid, mid - t["end"], 0))["speaker"]
 
 
-def assign_speakers(segments: list[tuple[float, float, str]], turns: list[dict]) -> str:
-    """Segmenty whisperu + úseky diarizace → text přepisu; repliky `**Mluvčí N** (m:ss): …` jen při ≥ 2 mluvčích."""
+def speaker_order(segments: list[tuple[float, float, str]], turns: list[dict]) -> list[tuple[str, float]]:
+    """Mluvčí, kteří mají text, v pořadí prvního segmentu: (spk, start prvního segmentu). Číslo mluvčího = pozice."""
+    order: dict[str, float] = {}
+    if turns:
+        for s, e, t in sorted((s, e, t.strip()) for s, e, t in segments if t.strip()):
+            order.setdefault(_speaker_of(s, e, turns), s)
+    return list(order.items())
+
+
+def speech_seconds(turns: list[dict]) -> dict[str, float]:
+    """Součet délek všech úseků na mluvčího (i těch bez textu)."""
+    sec: dict[str, float] = {}
+    for t in turns:
+        sec[t["speaker"]] = sec.get(t["speaker"], 0.0) + (t["end"] - t["start"])
+    return sec
+
+
+def assign_speakers(segments: list[tuple[float, float, str]], turns: list[dict],
+                    names: dict[str, str] | None = None) -> str:
+    """Segmenty whisperu + úseky diarizace → text přepisu; repliky `**Mluvčí N** (m:ss): …` jen při ≥ 2 mluvčích.
+    names = spk → jméno (jinak `Mluvčí N`, N = pozice v speaker_order)."""
     segs = sorted((s, e, t.strip()) for s, e, t in segments if t.strip())
     if not turns:
         return "\n".join(t for _, _, t in segs)
-    labeled = [(s, _speaker_of(s, e, turns), t) for s, e, t in segs]
-    names: dict[str, int] = {}
-    for _, spk, _ in labeled:
-        names.setdefault(spk, len(names) + 1)
-    if len(names) < 2:
+    order = speaker_order(segments, turns)
+    if len(order) < 2:
         return "\n".join(t for _, _, t in segs)
-    replicas: list[list] = []  # [start, číslo mluvčího, [texty]]
-    for s, spk, t in labeled:
-        if replicas and replicas[-1][1] == names[spk]:
+    names = names or {}
+    label = {spk: names.get(spk) or f"Mluvčí {i}" for i, (spk, _) in enumerate(order, 1)}
+    replicas: list[list] = []  # [start, návěstí, [texty]]
+    for s, e, t in segs:
+        lab = label[_speaker_of(s, e, turns)]
+        if replicas and replicas[-1][1] == lab:
             replicas[-1][2].append(t)
         else:
-            replicas.append([s, names[spk], [t]])
-    return "\n\n".join(f"**Mluvčí {n}** ({fmt_dur(s)}): {' '.join(ts)}" for s, n, ts in replicas)
+            replicas.append([s, lab, [t]])
+    return "\n\n".join(f"**{lab}** ({fmt_dur(s)}): {' '.join(ts)}" for s, lab, ts in replicas)
 
 
-def speaker_text(rid: str, segments: list[tuple[float, float, str]], turns: list[dict] | None) -> str:
+def speaker_text(rid: str, segments: list[tuple[float, float, str]], turns: list[dict] | None,
+                 names: dict[str, str] | None = None) -> str:
     """assign_speakers, který nikdy neblokuje poznámku: při chybě prostý přepis + varování."""
     try:
-        return assign_speakers(segments, turns or [])
+        return assign_speakers(segments, turns or [], names)
     except Exception as e:  # noqa: BLE001
         log.warning("%s: přiřazení mluvčích selhalo, přepis bez mluvčích: %s: %s", rid, type(e).__name__, str(e)[:300])
         return assign_speakers(segments, [])
@@ -527,7 +551,8 @@ def process(src: Path, rid: str, st: State, a: argparse.Namespace, tmpdir: Path,
             tr_s = round(time.time() - t, 1)
             log.info("%s: přepsáno (%d segmentů, %.1f s)", rid, len(segs), tr_s)
             t = time.time()
-            turns = diarize(local, dur) if any(s[2].strip() for s in segs) else None
+            diar = diarize(local, dur) if any(s[2].strip() for s in segs) else None
+            turns = diar["turns"] if diar is not None else None
             text = speaker_text(rid, segs, turns)
             speakers = count_speakers(text)
             if turns is not None:
