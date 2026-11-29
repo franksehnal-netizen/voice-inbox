@@ -34,7 +34,8 @@ iPhone PWA (app/, https://voice-inbox-5l6.pages.dev)
   Profil přibývá jen ručním příkazem (žádné samoučení); data, jména a otisky se do repa nikdy nedávají.
   `python worker\voices.py assign <rid> <jméno> --label "Mluvčí 2"` (nebo `--at m:ss`, `--force`) přiřadí mluvčího,
   přejmenuje ho v transkriptu a poznámce a přidá vzorek; `forget <jméno> <rid>` vzorek odebere; `list` vypíše
-  osoby, počty vzorků a matici podobnosti. Výstup: poslední řádek `VOICES_OK …` / `VOICES_FAIL <důvod>`.
+  osoby, počty vzorků a matici podobnosti; `rescan [--dry-run]` dodatečně rozpozná dosud nerozpoznané mluvčí
+  podle aktuálních profilů (bez přidání vzorku). Výstup: poslední řádek `VOICES_OK …` / `VOICES_FAIL <důvod>`.
 
 ## Příkazy
 

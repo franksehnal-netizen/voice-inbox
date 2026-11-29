@@ -3,6 +3,7 @@
   voices.py assign <rid> <jméno> (--label "<návěstí>" | --at m:ss) [--force]   tento mluvčí je <jméno>
   voices.py forget <jméno> <rid>                                                odebere vzorek z profilu
   voices.py list                                                                osoby, vzorky, matice skóre
+  voices.py rescan [--dry-run]                                                  nerozpoznané mluvčí znovu proti profilům
 
 Společné volby (před příkazem): --state-dir --vault --voices (výchozí hodnoty jako worker).
 Výstup: řádky `VOICES_WARN …`, poslední řádek `VOICES_OK …` (exit 0) nebo `VOICES_FAIL <důvod>` (exit 1).
@@ -183,6 +184,27 @@ def resolve_speaker(data: dict, a: argparse.Namespace, name: str, transcript: st
     raise Fail("unknown-label")
 
 
+def rewrite_texts(sd: Path, vault: Path, rid: str, it: dict, rename_from: str | None, name: str) -> bool:
+    """Kroky 3–4 přejmenování: transkript, pak poznámka (+ `voices:`). False = poznámka nenalezena."""
+    tx_path = sd / "transcripts" / f"{rid}.txt"
+    transcript = read_text(tx_path) if tx_path.exists() else ""
+    if rename_from and transcript:
+        new_t, _ = vm.relabel_note(transcript, rename_from, name)
+        if new_t != transcript:
+            w.atomic_write(tx_path, new_t)
+    note = Path(it["note"]) if it.get("note") and Path(it["note"]).exists() else w.find_note(vault, rid)
+    if note is None:
+        return False
+    text = read_text(note)
+    new_n, checks = vm.relabel_note(text, rename_from, name) if rename_from else (text, [])
+    new_n = vm.set_voices_frontmatter(new_n, w.load_voices(sd, rid))
+    if new_n != text:
+        w.atomic_write(note, new_n)
+    for line in checks:
+        warn("check: " + line)
+    return True
+
+
 def cmd_assign(a: argparse.Namespace) -> str:
     sd, name = Path(a.state_dir), a.name.strip()
     if not RID_RE.match(a.rid):
@@ -241,23 +263,51 @@ def cmd_assign(a: argparse.Namespace) -> str:
     # 2) embeddings/<rid>.json
     rec.update(label=name, manual=True, score=None)
     write_json(sd / "embeddings" / f"{a.rid}.json", data)
-    # 3) transkript
-    if rename_from and transcript:
-        new_t, _ = vm.relabel_note(transcript, rename_from, name)
-        if new_t != transcript:
-            w.atomic_write(tx_path, new_t)
-    # 4) poznámka
-    note = Path(it["note"]) if it.get("note") and Path(it["note"]).exists() else w.find_note(Path(a.vault), a.rid)
-    if note is None:
+    if not rewrite_texts(sd, Path(a.vault), a.rid, it, rename_from, name):
         raise Fail("note: missing")
-    text = read_text(note)
-    new_n, checks = vm.relabel_note(text, rename_from, name) if rename_from else (text, [])
-    new_n = vm.set_voices_frontmatter(new_n, w.load_voices(sd, a.rid))
-    if new_n != text:
-        w.atomic_write(note, new_n)
-    for line in checks:
-        warn("check: " + line)
     return f"assigned {name} ({spk}, vzorků {len(profiles.get(name, []))})"
+
+
+def cmd_rescan(a: argparse.Namespace) -> str:
+    """Nerozpoznaní mluvčí (`Mluvčí N`, nepotvrzení, s otiskem a dost řeči) proti aktuálním profilům; nepřidává vzorky."""
+    sd = Path(a.state_dir)
+    wait_mutex()
+    profiles = load_profiles(Path(a.voices))
+    st = w.State(sd / "state.json")
+    done = 0
+    for emb_path in sorted((sd / "embeddings").glob("*.json")):
+        rid = emb_path.stem
+        try:
+            data = load_emb(sd, rid)
+        except Fail:
+            warn(f"skip {rid}: poškozený soubor")
+            continue
+        it = st.items.get(rid)
+        if not data or not it:
+            continue
+        sp = data["speakers"]
+        cands = {k: r["emb"] for k, r in sp.items()
+                 if re.fullmatch(r"Mluvčí \d+", r.get("label") or "") and not r.get("manual")
+                 and vm.valid_emb(r.get("emb")) and (r.get("speech_s") or 0) >= vm.MIN_SPEECH_S}
+        if not cands:
+            continue
+        taken = {r.get("label") for r in sp.values() if r.get("label")}
+        free = {n: s for n, s in profiles.items() if n not in taken}
+        if not free:
+            continue
+        hits = vm.match_speakers(vm.score_table(cands, free))
+        for spk, (name, score) in sorted(hits.items(), key=lambda kv: sp[kv[0]].get("first_s", 0)):
+            old = sp[spk]["label"]
+            if a.dry_run:
+                print(f"{rid}: {old} → {name} {score:.2f}", flush=True)
+                done += 1
+                continue
+            sp[spk].update(label=name, score=round(score, 2), manual=False)
+            write_json(emb_path, data)  # embeddings → transkript → poznámka (jako assign), idempotentní
+            if not rewrite_texts(sd, Path(a.vault), rid, it, old, name):
+                warn(f"note-missing {rid}")
+            done += 1
+    return f"rescan {done} " + ("planned" if a.dry_run else "renamed")
 
 
 def cmd_forget(a: argparse.Namespace) -> str:
@@ -338,9 +388,10 @@ def main(argv: list[str] | None = None) -> int:
     pf.add_argument("name")
     pf.add_argument("rid")
     sub.add_parser("list")
+    sub.add_parser("rescan").add_argument("--dry-run", action="store_true")
     a = p.parse_args(argv)
     try:
-        msg = {"assign": cmd_assign, "forget": cmd_forget, "list": cmd_list}[a.cmd](a)
+        msg = {"assign": cmd_assign, "forget": cmd_forget, "list": cmd_list, "rescan": cmd_rescan}[a.cmd](a)
     except Fail as e:
         print(f"VOICES_FAIL {e}", flush=True)
         return 1

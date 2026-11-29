@@ -598,5 +598,28 @@ check("17 list", last.startswith("VOICES_OK") and re.search(r"^Osoba A: \d+ vzor
       and re.search(r"^Osoba B: 2 vzork", r.stdout, re.M) and re.search(r"^matice.*\n\s*Osoba A\s", r.stdout, re.M),
       (r.stdout, r.stderr[-300:]))
 
+# rescan: dodatečné rozpoznání dosud nerozpoznaných mluvčích proti aktuálním profilům
+put(long, "20261129-120200.m4a")
+worker(env=diar_env({"SPEAKER_00": [1, .2, 0, 0], "SPEAKER_01": [0, 0, 1, 0]}), voices=VOICES)
+vj = json.loads(VOICES.read_text("utf-8"))
+vj["Osoba D"] = [{"rid": "x", "spk": "S", "emb": [0, 0, 1, 0], "speech_s": 30}]
+VOICES.write_text(json.dumps(vj), "utf-8")
+n122 = note_of("20261129-120200"); before = n122.read_bytes(); vbefore = VOICES.read_bytes()
+r, last = voices("rescan", "--dry-run")
+check("17 rescan: dry-run nic nemění", last == "VOICES_OK rescan 1 planned"
+      and "20261129-120200: Mluvčí 2 → Osoba D 1.00" in r.stdout and n122.read_bytes() == before
+      and VOICES.read_bytes() == vbefore and emb_of("20261129-120200")["speakers"]["SPEAKER_01"]["label"] == "Mluvčí 2",
+      (r.stdout, r.stderr[-300:]))
+b110 = note_of("20261129-110100").read_text("utf-8")
+r, last = voices("rescan")
+t = n122.read_text("utf-8"); e = emb_of("20261129-120200")["speakers"]["SPEAKER_01"]
+check("17 rescan: přejmenuje jen nerozpoznané", last == "VOICES_OK rescan 1 renamed" and "**Osoba D** (0:31)" in t
+      and '"Osoba D 1.00"' in t and "**Osoba D** (0:31)" in (STATE / "transcripts" / "20261129-120200.txt").read_text("utf-8")
+      and "Osoba B (potvrzeno)" in b110 and note_of("20261129-110100").read_text("utf-8") == b110
+      and len(prof("Osoba D")) == 1 and e["label"] == "Osoba D" and e["manual"] is False
+      and e["orig_label"] == "Mluvčí 2" and e["score"] is not None, (r.stdout, r.stderr[-300:], t[:500]))
+r, last = voices("rescan")
+check("17 rescan: opakovaně nic", last == "VOICES_OK rescan 0 renamed" and n122.read_text("utf-8") == t, (r.stdout,))
+
 
 print(f"\nSOUHRN: {sum(results)}/{len(results)} PASS")
