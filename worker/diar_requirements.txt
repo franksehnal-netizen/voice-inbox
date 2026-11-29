@@ -1,0 +1,10 @@
+# Samostatný venv pro diarizaci (worker sám torch nemá):
+#   python -m venv "%LOCALAPPDATA%\voice_inbox\diar-venv"
+#   "%LOCALAPPDATA%\voice_inbox\diar-venv\Scripts\python.exe" -m pip install -r diar_requirements.txt ^
+#       --index-url https://download.pytorch.org/whl/cu128 --extra-index-url https://pypi.org/simple
+# Verze jsou pevné: torch z PyPI je na Windows CPU build a novější pytorch-metric-learning
+# vyžaduje torch >= 2.14, ke kterému neexistuje CUDA torchaudio.
+torch==2.11.0+cu128
+torchaudio==2.11.0+cu128
+pyannote.audio==4.1.1
+pytorch-metric-learning==2.9.0

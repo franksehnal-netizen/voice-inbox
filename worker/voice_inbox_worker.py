@@ -41,6 +41,7 @@ DEFAULTS = {
 AUDIO_RE = re.compile(r"^(\d{8}-\d{6})(-[a-z0-9]{1,8})?\.(m4a|mp4|aac|wav|mp3|webm)$")
 MIN_AGE_S = 20          # soubor musí být aspoň tak dlouho beze změny (dosync z Drive)
 MAX_ATTEMPTS = 3
+DIAR_MIN_S = 60         # diarizace mluvčích jen u nahrávek aspoň takhle dlouhých
 SUMMARY_BACKOFF_MIN = [10, 60, 360, 1440, 1440]   # čekání po n-tém neúspěšném shrnutí (výpadek, limit předplatného)
 MAX_SUMMARY_ATTEMPTS = len(SUMMARY_BACKOFF_MIN) + 1
 PENDING_MARK = "_Čeká na shrnutí._"   # dokud je v poznámce, worker ji smí přepsat/přesunout (Frank ji needitoval)
@@ -75,6 +76,7 @@ def _owner() -> str:
 
 SYSTEM_PROMPT = "Zpracováváš přepisy hlasových poznámek " + _owner() + """ do jeho Obsidian vaultu.
 Přepis je automatický (Whisper), může obsahovat chyby v rozpoznání – vykládej ho podle smyslu, nic nevymýšlej.
+Přepis může být rozdělený na repliky „**Mluvčí N** (čas)“ – ve shrnutí uváděj, kdo co řekl, jen když na tom záleží; mluvčí nepojmenovávej.
 
 Domény (pole domain):
 - ae – Acoustic Empire s.r.o. a další pracovní věci: akustické produkty (absorbéry, difuzory, BoomMount, Feel Fader),
@@ -182,10 +184,14 @@ def _cuda_dll_paths() -> None:
             os.environ["PATH"] = b + os.pathsep + os.environ["PATH"]
 
 
-def transcribe(path: Path) -> str:
+def transcribe(path: Path) -> list[tuple[float, float, str]]:
+    """Segmenty přepisu (start s, konec s, text)."""
     fake = os.environ.get("VOICE_INBOX_FAKE_TRANSCRIPT")
     if fake is not None:
-        return fake
+        return [(0.0, 0.0, fake)]
+    fake = os.environ.get("VOICE_INBOX_FAKE_SEGMENTS")
+    if fake is not None:
+        return [(float(s), float(e), str(t)) for s, e, t in json.loads(fake)]
     global _model
     import numpy as np
     if _model is None:
@@ -201,7 +207,47 @@ def transcribe(path: Path) -> str:
         raise RuntimeError("ffmpeg dekód: " + r.stderr.decode("utf-8", "replace").strip()[:300])
     audio = np.frombuffer(r.stdout, np.int16).astype(np.float32) / 32768.0
     segments, _ = _model.transcribe(audio, language="cs", vad_filter=True)
-    return "\n".join(s.text.strip() for s in segments if s.text.strip())
+    return [(s.start, s.end, s.text) for s in segments]
+
+
+def hf_token() -> str | None:
+    """HF_TOKEN z prostředí; úloha Plánovače ho nemusí mít (přibyl po startu) → dočíst z HKCU\\Environment."""
+    if os.environ.get("HF_TOKEN"):
+        return os.environ["HF_TOKEN"]
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as k:
+            return winreg.QueryValueEx(k, "HF_TOKEN")[0] or None
+    except OSError:
+        return None
+
+
+def diarize(path: Path, duration: float) -> list[dict] | None:
+    """Úseky mluvčích z diarize.py v diar-venv. None = přeskočeno/selhalo → přepis bez mluvčích."""
+    if duration < DIAR_MIN_S:
+        return None
+    fake = os.environ.get("VOICE_INBOX_FAKE_DIAR")
+    try:
+        if fake is not None:
+            if fake == "FAIL":
+                raise RuntimeError("simulované selhání")
+            out = fake
+        else:
+            py = Path(os.environ.get("VOICE_INBOX_DIAR_PY") or LOCAL / "diar-venv" / "Scripts" / "python.exe")
+            token = hf_token()
+            if not py.exists() or not token:
+                raise RuntimeError(f"chybí {'diar-venv' if not py.exists() else 'HF_TOKEN'}")
+            r = subprocess.run([str(py), str(Path(__file__).with_name("diarize.py")), str(path)],
+                               capture_output=True, timeout=max(300, 0.5 * duration), creationflags=NO_WINDOW,
+                               env=dict(os.environ, HF_TOKEN=token), stdin=subprocess.DEVNULL)
+            if r.returncode != 0:
+                raise RuntimeError(f"rc={r.returncode} " + r.stderr.decode("utf-8", "replace").strip()[-300:])
+            out = r.stdout.decode("utf-8").strip().splitlines()[-1]
+        turns = json.loads(out)
+        return [{"start": float(t["start"]), "end": float(t["end"]), "speaker": str(t["speaker"])} for t in turns]
+    except Exception as e:  # noqa: BLE001 – diarizace nikdy neblokuje poznámku
+        log.warning("diarizace selhala, přepis bez mluvčích: %s: %s", type(e).__name__, str(e)[:300])
+        return None
 
 
 def rid_time(rid: str) -> dt.datetime:
@@ -333,6 +379,8 @@ def render_note(rid: str, transcript: str, duration: float, audio_rel: str, sm: 
         status = "needs-summary" if transcript.strip() else "no-speech"
         summary = PENDING_MARK if transcript.strip() else "_Bez řeči._"
         tasks, tags, related = "", "voice-note, nezarazeno", ""
+    n_spk = count_speakers(transcript)
+    speakers = f"\nspeakers: {n_spk}" if n_spk >= 2 else ""
     return f"""---
 title: "{title}"
 type: source
@@ -341,7 +389,7 @@ created: {created}
 updated: {dt.date.today().isoformat()}
 recording_id: {rid}
 recorded: {t:%Y-%m-%dT%H:%M:%S}
-duration: "{fmt_dur(duration)}"
+duration: "{fmt_dur(duration)}"{speakers}
 audio: "{audio_rel}"
 status: {status}
 ---
@@ -461,11 +509,19 @@ def process(src: Path, rid: str, st: State, a: argparse.Namespace, tmpdir: Path,
             dur = probe(local)
             log.info("%s: %s, %s, přepisuji…", rid, src.name, fmt_dur(dur))
             t = time.time()
-            text = transcribe(local)
+            segs = transcribe(local)
+            tr_s = round(time.time() - t, 1)
+            log.info("%s: přepsáno (%d segmentů, %.1f s)", rid, len(segs), tr_s)
+            t = time.time()
+            turns = diarize(local, dur)
+            text = assign_speakers(segs, turns or [])
+            speakers = count_speakers(text)
+            if turns is not None:
+                log.info("%s: diarizace %d mluvčí, %.1f s", rid, max(speakers, 1), time.time() - t)
             atomic_write(Path(a.state_dir) / "transcripts" / f"{rid}.txt", text)
             st.set(rid, status="transcribed", src=src.name, duration=dur, chars=len(text), attempts=0,
-                   transcribe_s=round(time.time() - t, 1))
-            log.info("%s: přepsáno (%d znaků, %.1f s)", rid, len(text), time.time() - t)
+                   transcribe_s=tr_s, speakers=speakers,
+                   diarize_s=round(time.time() - t, 1) if turns is not None else None)
             it = st.get(rid)
         if it["status"] == "transcribed":
             target = Path(it["archive"]) if it.get("archive") else archive_target(Path(a.processed), rid, src.name)

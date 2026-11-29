@@ -246,4 +246,27 @@ for rid, (dom, text) in cases.items():
           and all(l in pages for l in links), links)
     print(f"     ({time.time() - t0:.1f} s) {nn.name}\n" + t.split("## Přepis")[0])
 
+# 15) diarizace (fake segmenty + fake úseky; reálný pyannote se testuje ručně)
+long = ROOT / "long.m4a"; ff("-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono", "-t", "61", "-c:a", "aac", str(long))
+segs = json.dumps([[0.5, 3, "Kdy dorazí panely?"], [4, 7, "Ve čtvrtek."]])
+turns = json.dumps([{"start": 0, "end": 3.5, "speaker": "SPEAKER_00"}, {"start": 3.8, "end": 8, "speaker": "SPEAKER_01"}])
+put(long, "20261129-090000.m4a"); worker(env={"VOICE_INBOX_FAKE_SEGMENTS": segs, "VOICE_INBOX_FAKE_DIAR": turns})
+t = note_of("20261129-090000").read_text("utf-8")
+check("15 diar: repliky v poznámce", "**Mluvčí 1** (0:00): Kdy dorazí panely?\n\n**Mluvčí 2** (0:04): Ve čtvrtek." in t, t)
+check("15 diar: speakers ve frontmatteru", "\nspeakers: 2\n" in t and state()["20261129-090000"]["speakers"] == 2,
+      (t[:400], state()["20261129-090000"]))
+put(long, "20261129-090100.m4a"); worker(env={"VOICE_INBOX_FAKE_SEGMENTS": segs, "VOICE_INBOX_FAKE_DIAR": "FAIL"})
+t = note_of("20261129-090100").read_text("utf-8")
+check("15 diar FAIL: prostý přepis, poznámka vznikla", "Kdy dorazí panely?\nVe čtvrtek." in t and "speakers:" not in t, t)
+put(speech, "20261129-090200.m4a"); worker(env={"VOICE_INBOX_FAKE_SEGMENTS": segs, "VOICE_INBOX_FAKE_DIAR": turns})
+check("15 diar: krátká nahrávka bez diarizace", "Mluvčí" not in note_of("20261129-090200").read_text("utf-8"))
+make_due(); worker(env={"VOICE_INBOX_FAKE_SUMMARY": fake_sm})  # fake_sm z testu 11
+t = note_of("20261129-090000").read_text("utf-8")
+check("15 diar: dosumarizace zachová repliky a speakers", state()["20261129-090000"]["note_status"] == "summarized"
+      and "**Mluvčí 2** (0:04): Ve čtvrtek." in t and "\nspeakers: 2\n" in t, t)
+saved = os.environ.pop("HF_TOKEN", None)
+check("15 diar: token z registru", bool(w.hf_token()))
+if saved is not None:
+    os.environ["HF_TOKEN"] = saved
+
 print(f"\nSOUHRN: {sum(results)}/{len(results)} PASS")
