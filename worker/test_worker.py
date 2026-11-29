@@ -264,6 +264,29 @@ make_due(); worker(env={"VOICE_INBOX_FAKE_SUMMARY": fake_sm})  # fake_sm z testu
 t = note_of("20261129-090000").read_text("utf-8")
 check("15 diar: dosumarizace zachová repliky a speakers", state()["20261129-090000"]["note_status"] == "summarized"
       and "**Mluvčí 2** (0:04): Ve čtvrtek." in t and "\nspeakers: 2\n" in t, t)
+def worker_log(**env):  # spustí worker a vrátí, co během běhu přibylo do worker.log
+    lg = STATE / "worker.log"; n = len(lg.read_text("utf-8")) if lg.exists() else 0
+    worker(env=env); return lg.read_text("utf-8")[n:]
+
+
+put(long, "20261129-090300.m4a")
+lg = worker_log(VOICE_INBOX_FAKE_SEGMENTS=segs, VOICE_INBOX_DIAR_PY=str(ROOT / "neni" / "python.exe"))
+check("15 diar bez venv: poznámka bez mluvčích + warning",
+      state()["20261129-090300"]["status"] == "archived" and "speakers:" not in note_of("20261129-090300").read_text("utf-8")
+      and "diarizace selhala" in lg and "chybí diar-venv" in lg, lg)
+put(long, "20261129-090400.m4a")
+lg = worker_log(VOICE_INBOX_FAKE_SEGMENTS=segs, VOICE_INBOX_DIAR_PY=sys.executable)  # python bez torch → rc≠0
+check("15 diar rc≠0: poznámka bez mluvčích + warning s rc",
+      state()["20261129-090400"]["status"] == "archived" and "speakers:" not in note_of("20261129-090400").read_text("utf-8")
+      and "diarizace selhala" in lg and "rc=" in lg, lg)
+DIAR_PY = Path(os.environ["LOCALAPPDATA"]) / "voice_inbox" / "diar-venv" / "Scripts" / "python.exe"
+r = subprocess.run([str(DIAR_PY), "-c", "import sys; sys.path.insert(0, sys.argv[1]); import diarize; "
+                    "from pyannote.audio.telemetry.metrics import is_metrics_enabled; import huggingface_hub.constants as c; "
+                    "print(is_metrics_enabled(), c.HF_HUB_OFFLINE)", str(Path(w.__file__).parent)],
+                   capture_output=True, text=True, env={k: v for k, v in os.environ.items()
+                                                       if k not in ("PYANNOTE_METRICS_ENABLED", "HF_HUB_OFFLINE")})
+check("15 diar: bez telemetrie pyannote a offline HF", r.stdout.strip().splitlines()[-1:] == ["False True"],
+      (r.returncode, r.stdout[-200:], r.stderr[-500:]))
 saved = os.environ.pop("HF_TOKEN", None)
 check("15 diar: token z registru", bool(w.hf_token()))
 if saved is not None:

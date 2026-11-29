@@ -11,6 +11,12 @@ import subprocess
 import sys
 import warnings
 
+# vše lokálně: pyannote jinak posílá telemetrii na otel.pyannote.ai (čte se při importu → nastavit před ním);
+# HF offline = model jen z cache – první stažení: HF_HUB_OFFLINE=0 (viz README)
+os.environ["PYANNOTE_METRICS_ENABLED"] = "false"
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+
 MODEL = "pyannote/speaker-diarization-community-1"
 SR = 16000
 
@@ -20,7 +26,6 @@ def main() -> int:
         print("usage: diarize.py <audio>", file=sys.stderr)
         return 2
     warnings.filterwarnings("ignore")
-    os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
     import numpy as np
     import torch
     from pyannote.audio import Pipeline

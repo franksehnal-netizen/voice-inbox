@@ -48,3 +48,5 @@ Diarizace (volitelná): samostatný venv `%LOCALAPPDATA%\voice_inbox\diar-venv` 
 v hlavičce `worker/diar_requirements.txt`. Model `pyannote/speaker-diarization-community-1` je gated: účet na
 huggingface.co, na stránce modelu přijmout podmínky, read token jako user proměnná prostředí `HF_TOKEN`
 (worker ji dočte z registru, restart úlohy netřeba). Ruční test: `diar-venv\Scripts\python.exe worker\diarize.py <audio>`.
+`diarize.py` běží offline (model jen z HF cache, telemetrie pyannote vypnutá) – první stažení modelu
+s `HF_HUB_OFFLINE=0` v prostředí ručního testu.
