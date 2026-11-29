@@ -168,7 +168,7 @@ def resolve_speaker(data: dict, a: argparse.Namespace, name: str, transcript: st
             raise Fail(f"bad-time: {a.at}") from e
         if spk is None or spk not in speakers:
             raise Fail("no-speaker-at")
-        if speakers[spk].get("label") is None and (has_text or any(r.get("label") for r in speakers.values())):
+        if speakers[spk].get("label") is None and (has_text or any(r.get("orig_label") for r in speakers.values())):
             raise Fail("no-text")  # mluvčí bez replik v přepisu (duch)
         return spk
     by_pos = sorted(speakers, key=lambda k: speakers[k].get("first_s", 0))

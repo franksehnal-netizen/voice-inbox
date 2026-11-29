@@ -647,6 +647,27 @@ worker(env={"VOICE_INBOX_FAKE_SEGMENTS": segs2, "VOICE_INBOX_FAKE_DIAR": "FAIL"}
 check("17 worker: zastaralé embeddings se při selhání diarizace smažou", emb_of("20261129-130200") is None
       and "voices:" not in note_of("20261129-130200").read_text("utf-8"))
 
+# bootstrap (spec §6): plain transcript před krokem 1/2, dva mluvčí pojmenovaní postupně přes --at
+put(long, "20261129-130101.m4a")
+worker(env={"VOICE_INBOX_FAKE_SEGMENTS": segs2, "VOICE_INBOX_FAKE_DIAR": "FAIL"}, voices=VOICES)
+d2 = json.dumps({"turns": turns2, "embeddings": {"SPEAKER_00": [-1, 0, 0, 0], "SPEAKER_01": [0, -1, 0, 0]}})
+n1301 = note_of("20261129-130101")
+rb1, lb1 = voices("assign", "20261129-130101", "Osoba C", "--at", "0:10", env={"VOICE_INBOX_FAKE_DIAR": d2})
+rb2, lb2 = voices("assign", "20261129-130101", "Osoba E", "--at", "0:40", env={"VOICE_INBOX_FAKE_DIAR": d2})
+tb = n1301.read_text("utf-8")
+check("17 assign: bootstrap – dva mluvčí postupně přes --at", lb1.startswith("VOICES_OK") and lb2.startswith("VOICES_OK")
+      and 'voices: ["Osoba C (potvrzeno)", "Osoba E (potvrzeno)"]' in tb, (rb1.stdout, rb2.stdout, tb[:400]))
+voices("forget", "Osoba C", "20261129-130101"); voices("forget", "Osoba E", "20261129-130101")  # úklid
+check("17 assign: úklid po bootstrapu", not ({"Osoba C", "Osoba E"} & set(json.loads(VOICES.read_text("utf-8"))))
+      and len(prof("Osoba B")) == 2)
+# duch v monologu kroku 2 zůstává odmítnutý (orig_label u mluvčího je, u ducha ne)
+put(long, "20261129-130102.m4a")
+worker(env={"VOICE_INBOX_FAKE_SEGMENTS": segs2, "VOICE_INBOX_FAKE_DIAR": json.dumps(
+    {"turns": [{"start": 0, "end": 45, "speaker": "SPEAKER_00"}, {"start": 50, "end": 55, "speaker": "SPEAKER_02"}],
+     "embeddings": {"SPEAKER_00": [1, .2, 0, 0], "SPEAKER_02": [-1, 0, 0, 0]}})}, voices=VOICES)
+rg, lg2 = voices("assign", "20261129-130102", "Osoba C", "--at", "0:52")
+check("17 assign: duch v monologu → no-text", lg2 == "VOICES_FAIL no-text", (rg.stdout, emb_of("20261129-130102")))
+
 # rescan: dodatečné rozpoznání dosud nerozpoznaných mluvčích proti aktuálním profilům
 put(long, "20261129-120200.m4a")
 worker(env=diar_env({"SPEAKER_00": [1, .2, 0, 0], "SPEAKER_01": [0, 0, 1, 0]}), voices=VOICES)
