@@ -467,4 +467,123 @@ t = note_of("20261129-110100").read_text("utf-8")
 check("16 hlasy: voices přežije dosumarizaci", state()["20261129-110100"]["note_status"] == "summarized"
       and 'voices: ["Osoba A 0.98", "Mluvčí 2"]' in t, t[:600])
 
+
+# 17) voices.py: assign / forget / list (fake otisky; jen „Osoba A/B/C“)
+import re  # noqa: E402
+import voices as vcs  # noqa: E402
+
+VOICES_PY = str(Path(WORKER).with_name("voices.py"))
+
+
+def voices(*args, env=None):
+    """Spustí voices.py (vždy s --voices z ROOT); vrací (proces, poslední řádek stdout)."""
+    r = subprocess.run([sys.executable, VOICES_PY, "--state-dir", str(STATE), "--vault", str(VAULT),
+                        "--voices", str(VOICES), *args], env=dict(os.environ, **(env or {})),
+                       capture_output=True, text=True, encoding="utf-8", stdin=subprocess.DEVNULL)
+    lines = r.stdout.strip().splitlines()
+    return r, (lines[-1] if lines else "")
+
+
+def prof(name):
+    return json.loads(VOICES.read_text("utf-8")).get(name, [])
+
+
+check("17 pomocné: map_labels_by_times a speaker_at",
+      vcs.map_labels_by_times("**Mluvčí 1** (0:00): a\n\n**Mluvčí 2** (0:04): b\n\n**Mluvčí 1** (0:06): c",
+                              [{"start": 0, "end": 3.5, "speaker": "S0"}, {"start": 3.8, "end": 8, "speaker": "S1"}])
+      == {"Mluvčí 2": "S1"}  # Mluvčí 1: jen 1 z 2 replik v úseku S0 (0:06 patří S1) → pod 80 %
+      and vcs.speaker_at([{"start": 1, "end": 2, "speaker": "S0"}], 1.5) == "S0"
+      and vcs.speaker_at([{"start": 1, "end": 2, "speaker": "S0"}], 2.5) is None
+      and vcs.parse_time("1:02:05") == 3725 and vcs.parse_time("0:30") == 30)
+
+segs3 = json.dumps([[0.5, 3, "Kdy dorazí panely?"], [52, 55, "Ve čtvrtek."]])
+put(long, "20261129-120000.m4a")
+worker(env=diar_env({"SPEAKER_00": [1, .2, 0, 0], "SPEAKER_01": [0, 0, 1, 0]}), voices=VOICES)
+put(long, "20261129-120100.m4a")
+worker(env={"VOICE_INBOX_FAKE_SEGMENTS": segs3, "VOICE_INBOX_FAKE_DIAR": json.dumps(
+    {"turns": [{"start": 0, "end": 51, "speaker": "SPEAKER_00"}, {"start": 51, "end": 61, "speaker": "SPEAKER_01"}],
+     "embeddings": {"SPEAKER_00": [1, .2, 0, 0], "SPEAKER_01": [0, 0, 0, 1]}})}, voices=VOICES)
+check("17 příprava: 120000 a 120100 mají Mluvčí 2", all(
+    "**Mluvčí 2** (" in note_of(r).read_text("utf-8") and emb_of(r) for r in ("20261129-120000", "20261129-120100")))
+
+n110 = note_of("20261129-110100"); old_n = n110.read_text("utf-8")
+r, last = voices("assign", "20261129-110100", "Osoba B", "--label", "Mluvčí 2")
+t = n110.read_text("utf-8"); e = emb_of("20261129-110100")["speakers"]["SPEAKER_01"]
+tr = (STATE / "transcripts" / "20261129-110100.txt").read_text("utf-8")
+check("17 assign: přejmenuje a přidá vzorek", last.startswith("VOICES_OK") and "**Osoba B** (0:31)" in t
+      and 'voices: ["Osoba A 0.98", "Osoba B (potvrzeno)"]' in t and "**Osoba B** (0:31)" in tr
+      and len(prof("Osoba B")) == 2 and e["label"] == "Osoba B" and e["manual"] is True and e["score"] is None
+      and e["orig_label"] == "Mluvčí 2", (r.stdout, r.stderr[-300:], t[:500]))
+r, last = voices("assign", "20261129-110100", "Osoba B", "--label", "Mluvčí 2")
+check("17 assign: idempotentní", last.startswith("VOICES_OK") and n110.read_text("utf-8") == t
+      and len(prof("Osoba B")) == 2, (r.stdout, r.stderr[-300:]))
+w.atomic_write(n110, old_n); (STATE / "transcripts" / "20261129-110100.txt").write_text(  # pád po zápisu embeddings
+    "**Osoba A** (0:00): Kdy dorazí panely?\n\n**Mluvčí 2** (0:31): Ve čtvrtek.", "utf-8")
+r, last = voices("assign", "20261129-110100", "Osoba B", "--label", "Mluvčí 2")
+check("17 assign: dokončení po pádu", last.startswith("VOICES_OK") and n110.read_text("utf-8") == t
+      and "**Osoba B** (0:31)" in (STATE / "transcripts" / "20261129-110100.txt").read_text("utf-8")
+      and len(prof("Osoba B")) == 2, (r.stdout, r.stderr[-300:]))
+r, last = voices("assign", "20261129-110100", "Osoba A", "--label", "Osoba B")
+check("17 assign: name-taken", last == "VOICES_FAIL name-taken" and n110.read_text("utf-8") == t, (r.stdout, r.stderr[-300:]))
+
+n120 = note_of("20261129-120000")
+r, last = voices("assign", "20261129-120000", "Osoba B", "--label", "Mluvčí 2")
+check("17 assign: unlike-profile", last == "VOICES_FAIL unlike-profile" and len(prof("Osoba B")) == 2
+      and "**Mluvčí 2** (0:31)" in n120.read_text("utf-8")
+      and emb_of("20261129-120000")["speakers"]["SPEAKER_01"]["label"] == "Mluvčí 2", (r.stdout, r.stderr[-300:]))
+r, last = voices("assign", "20261129-120000", "Osoba B", "--label", "Mluvčí 2", "--force")
+check("17 assign: --force", last.startswith("VOICES_OK") and len(prof("Osoba B")) == 3
+      and "**Osoba B** (0:31)" in n120.read_text("utf-8"), (r.stdout, r.stderr[-300:]))
+before = n120.read_text("utf-8")
+r, last = voices("forget", "Osoba B", "20261129-120000")
+check("17 forget", last.startswith("VOICES_OK") and len(prof("Osoba B")) == 2
+      and emb_of("20261129-120000")["speakers"]["SPEAKER_01"]["manual"] is False
+      and n120.read_text("utf-8") == before, (r.stdout, r.stderr[-300:]))
+r, last = voices("forget", "Osoba B", "20261129-120000")
+check("17 forget: už není → no-sample", last == "VOICES_FAIL no-sample", (r.stdout,))
+
+n121 = note_of("20261129-120100")
+r, last = voices("assign", "20261129-120100", "Osoba C", "--label", "Mluvčí 2")
+check("17 assign: krátký vzorek", "VOICES_WARN sample-too-short" in r.stdout and last.startswith("VOICES_OK")
+      and "Osoba C" not in json.loads(VOICES.read_text("utf-8")) and "**Osoba C** (0:52)" in n121.read_text("utf-8"),
+      (r.stdout, r.stderr[-300:]))
+
+os.remove(STATE / "embeddings" / "20261129-090000.json")
+d15 = json.dumps({"turns": json.loads(turns), "embeddings": {"SPEAKER_00": [0, 0, 0, 1], "SPEAKER_01": [0, 0, 1, 1]}})
+r, last = voices("assign", "20261129-090000", "Osoba C", "--label", "Mluvčí 2", env={"VOICE_INBOX_FAKE_DIAR": d15})
+e = emb_of("20261129-090000")
+check("17 assign: re-diarizace podle časů", last.startswith("VOICES_OK") and "VOICES_WARN sample-too-short" in r.stdout
+      and "**Osoba C** (0:04)" in note_of("20261129-090000").read_text("utf-8") and e
+      and e["speakers"]["SPEAKER_01"]["label"] == "Osoba C" and e["speakers"]["SPEAKER_01"]["orig_label"] == "Mluvčí 2"
+      and e["speakers"]["SPEAKER_00"]["orig_label"] == "Mluvčí 1" and e["speakers"]["SPEAKER_01"]["first_s"] == 3.8,
+      (r.stdout, r.stderr[-300:], e))
+
+n090 = note_of("20261129-090100"); before = n090.read_text("utf-8")
+d1 = json.dumps({"turns": [{"start": 0, "end": 61, "speaker": "SPEAKER_00"}], "embeddings": {"SPEAKER_00": [1, .2, 0, 0]}})
+r, last = voices("assign", "20261129-090100", "Osoba A", "--label", "Mluvčí 1", env={"VOICE_INBOX_FAKE_DIAR": d1})
+check("17 assign: prostý přepis chce --at", last == "VOICES_FAIL needs-at" and n090.read_text("utf-8") == before, (r.stdout, r.stderr[-300:]))
+r, last = voices("assign", "20261129-090100", "Osoba A", "--at", "0:30", env={"VOICE_INBOX_FAKE_DIAR": d1})
+after = n090.read_text("utf-8")
+check("17 assign: prostý přepis s --at", last.startswith("VOICES_OK") and 'voices: ["Osoba A (potvrzeno)"]' in after
+      and re.sub(r"voices: .*\n", "", after) == before and (STATE / "transcripts" / "20261129-090100.txt").read_text("utf-8")
+      == "Kdy dorazí panely?\nVe čtvrtek.", (r.stdout, r.stderr[-300:], after[:400]))
+
+n110 = note_of("20261129-110000"); moved = VAULT / "jina" / n110.name
+moved.parent.mkdir(); shutil.move(str(n110), str(moved))
+r, last = voices("assign", "20261129-110000", "Osoba A", "--label", "Osoba A")
+check("17 assign: přesunutá poznámka", last.startswith("VOICES_OK") and not n110.exists()
+      and 'voices: ["Osoba A (potvrzeno)", "Osoba B 0.98"]' in moved.read_text("utf-8"), (r.stdout, r.stderr[-300:]))
+
+r, last = voices("assign", "20991231-000000", "Osoba A", "--label", "Mluvčí 1")
+check("17 assign: unknown-rid", last == "VOICES_FAIL unknown-rid", r.stdout)
+r, last = voices("assign", "20261129-110100", "Osoba C", "--label", "mluvčí 2")
+check("17 assign: unknown-label", last == "VOICES_FAIL unknown-label" and "Osoba A" in r.stdout
+      and "Osoba B" in r.stdout and "VOICES_WARN" in r.stdout, r.stdout)
+
+r, last = voices("list")
+check("17 list", last.startswith("VOICES_OK") and re.search(r"^Osoba A: \d+ vzork", r.stdout, re.M)
+      and re.search(r"^Osoba B: 2 vzork", r.stdout, re.M) and re.search(r"^matice.*\n\s*Osoba A\s", r.stdout, re.M),
+      (r.stdout, r.stderr[-300:]))
+
+
 print(f"\nSOUHRN: {sum(results)}/{len(results)} PASS")

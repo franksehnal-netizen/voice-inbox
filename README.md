@@ -30,6 +30,12 @@ iPhone PWA (app/, https://voice-inbox-5l6.pages.dev)
 - Nahrávka `failed` (3× nečitelné audio) zůstává v `incoming`. Znovu zkusit: `python worker/voice_inbox_worker.py --retry-failed`.
 - Index, `_hot` a log vaultu worker nemění; zapracování do wiki vault skillem `voice-notes-ingest` („projdi hlasovky“).
 
+- Známé hlasy: `%LOCALAPPDATA%\voice_inbox\voices.json` (mimo repo) drží profily `{jméno: [vzorky s otiskem hlasu]}`.
+  Profil přibývá jen ručním příkazem (žádné samoučení); data, jména a otisky se do repa nikdy nedávají.
+  `python worker\voices.py assign <rid> <jméno> --label "Mluvčí 2"` (nebo `--at m:ss`, `--force`) přiřadí mluvčího,
+  přejmenuje ho v transkriptu a poznámce a přidá vzorek; `forget <jméno> <rid>` vzorek odebere; `list` vypíše
+  osoby, počty vzorků a matici podobnosti. Výstup: poslední řádek `VOICES_OK …` / `VOICES_FAIL <důvod>`.
+
 ## Příkazy
 
 ```powershell
