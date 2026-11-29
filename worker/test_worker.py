@@ -98,6 +98,12 @@ check("0 relabel: CRLF", 'title: "Mluvčí 2 a Osoba C"' in _nt and "Osoba B nav
       and any("s Mluvčím 2" in x for x in _nw), (_nt, _nw))
 _nt, _nw = vm.relabel_note("**Mluvčí 1** (0:00): Ahoj.\n", "Mluvčí 1", "Osoba A")
 check("0 relabel: bez frontmatteru", _nt == "**Osoba A** (0:00): Ahoj.\n" and _nw == [], (_nt, _nw))
+_mt = ('---\ntitle: "x"\n---\n\n## Shrnutí\n\n**Osoba A** (spoluzakladatel) navrhla cenu.\n\n## Přepis\n\n'
+       '**Osoba A** (0:00): Ahoj.\n\n**Osoba A** (1:02:05): Čau.\n')
+_nt, _nw = vm.relabel_note(_mt, "Osoba A", "Osoba C")
+check("0 relabel: hlavičky jen na začátku řádku s časem", "**Osoba A** (spoluzakladatel)" in _nt
+      and "**Osoba C** (0:00): Ahoj." in _nt and "**Osoba C** (1:02:05): Čau." in _nt
+      and _nt.count("**Osoba A**") == 1, (_nt, _nw))
 _vt = vm.set_voices_frontmatter(_N, ["Osoba A 0.97", "Mluvčí 2"])
 _bare = '---\ntitle: "x"\nspeakers: 2\nduration: 5\n---\n\nTělo\n'
 _ins = vm.set_voices_frontmatter(_bare, ["Osoba A"])
@@ -597,6 +603,49 @@ r, last = voices("list")
 check("17 list", last.startswith("VOICES_OK") and re.search(r"^Osoba A: \d+ vzork", r.stdout, re.M)
       and re.search(r"^Osoba B: 2 vzork", r.stdout, re.M) and re.search(r"^matice.*\n\s*Osoba A\s", r.stdout, re.M),
       (r.stdout, r.stderr[-300:]))
+
+# I1: rescan počítá náskok přes VŠECHNY profily – obsazené jméno nesmí dát mluvčímu druhou nejlepší osobu
+_v_orig = VOICES.read_bytes()
+_vj = json.loads(_v_orig.decode("utf-8"))
+_vj["Osoba C"] = [{"rid": "x", "spk": "S", "emb": [1, 1, 0, 0], "speech_s": 30}]
+VOICES.write_text(json.dumps(_vj), "utf-8")  # kandidát [1,.35,0,0]: A 0,94, C 0,90 → při zpracování bez jména
+put(long, "20261129-130000.m4a")
+worker(env=diar_env({"SPEAKER_00": [1, 0, 0, 0], "SPEAKER_01": [1, .35, 0, 0]}), voices=VOICES)
+VOICES.write_bytes(_v_orig)  # Osoba C pryč z profilů
+e = emb_of("20261129-130000")
+check("17 rescan příprava: S0 Osoba A, S1 nerozpoznán", e and e["speakers"]["SPEAKER_00"]["label"] == "Osoba A"
+      and e["speakers"]["SPEAKER_01"]["label"] == "Mluvčí 2", e)
+vj2 = json.loads(_v_orig.decode("utf-8")); vj2["Osoba C"] = _vj["Osoba C"]
+VOICES.write_text(json.dumps(vj2), "utf-8")  # profil C je teď „volný“ – bez náskoku přes A by ho rescan dal S1
+r, last = voices("rescan", "--dry-run")
+VOICES.write_bytes(_v_orig)
+check("17 rescan: náskok přes všechny profily i obsazené jméno", last == "VOICES_OK rescan 0 planned"
+      and "20261129-130000" not in r.stdout, (r.stdout, r.stderr[-300:]))
+
+# I2: opakování dřívější opravy po záměně nepřejmenuje cizí repliky
+put(long, "20261129-130100.m4a")
+worker(env=diar_env({"SPEAKER_00": [1, 0, 0, 0], "SPEAKER_01": [-1, 0, 0, 0]}), voices=VOICES)  # S1 nepodobný nikomu
+tr130 = STATE / "transcripts" / "20261129-130100.txt"
+r1, l1 = voices("assign", "20261129-130100", "Osoba C", "--label", "Osoba A")
+r2, l2 = voices("assign", "20261129-130100", "Osoba A", "--label", "Mluvčí 2", "--force")
+swapped = tr130.read_text("utf-8")
+r3, l3 = voices("assign", "20261129-130100", "Osoba C", "--at", "0:10")
+check("17 assign: opakovaná oprava po záměně nepřejmenuje druhého mluvčího",
+      l1.startswith("VOICES_OK") and l2.startswith("VOICES_OK") and l3.startswith("VOICES_OK")
+      and "**Osoba C** (0:00)" in swapped and "**Osoba A** (0:31)" in swapped
+      and "**Osoba C** (0:00)" in tr130.read_text("utf-8") and "**Osoba A** (0:31)" in tr130.read_text("utf-8")
+      and "**Osoba C** (0:31)" not in tr130.read_text("utf-8"), (r1.stdout, r2.stdout, r3.stdout, tr130.read_text("utf-8")))
+voices("forget", "Osoba A", "20261129-130100"); voices("forget", "Osoba C", "20261129-130100")  # úklid vzorků
+check("17 assign: úklid po záměně", "Osoba C" not in json.loads(VOICES.read_text("utf-8")) and len(prof("Osoba B")) == 2
+      and not any(s["rid"] == "20261129-130100" for s in prof("Osoba A")))
+
+# M5: zastaralý embeddings/<rid>.json z dřívějšího běhu nesmí přežít selhání diarizace při opakování
+(STATE / "embeddings").mkdir(exist_ok=True)
+(STATE / "embeddings" / "20261129-130200.json").write_text('{"turns": [], "speakers": {}}', "utf-8")
+put(long, "20261129-130200.m4a")
+worker(env={"VOICE_INBOX_FAKE_SEGMENTS": segs2, "VOICE_INBOX_FAKE_DIAR": "FAIL"}, voices=VOICES)
+check("17 worker: zastaralé embeddings se při selhání diarizace smažou", emb_of("20261129-130200") is None
+      and "voices:" not in note_of("20261129-130200").read_text("utf-8"))
 
 # rescan: dodatečné rozpoznání dosud nerozpoznaných mluvčích proti aktuálním profilům
 put(long, "20261129-120200.m4a")

@@ -51,8 +51,9 @@ def main() -> int:
              for s, _, spk in out.exclusive_speaker_diarization.itertracks(yield_label=True)]
     embs = {}
     emb = getattr(out, "speaker_embeddings", None)
-    if emb is not None:
-        for spk, vec in zip(out.speaker_diarization.labels(), np.asarray(emb, dtype=np.float64)):
+    labels = out.speaker_diarization.labels() if emb is not None else []
+    if emb is not None and len(labels) == len(emb):  # nesouhlasí-li počty, žádné otisky (zip by je přiřadil špatně)
+        for spk, vec in zip(labels, np.asarray(emb, dtype=np.float64)):
             if np.all(np.isfinite(vec)) and np.linalg.norm(vec) > 0:
                 embs[spk] = [round(float(x), 5) for x in vec]
     print(json.dumps({"turns": turns, "embeddings": embs}))

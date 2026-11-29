@@ -606,6 +606,7 @@ def process(src: Path, rid: str, st: State, a: argparse.Namespace, tmpdir: Path,
             tr_s = round(time.time() - t, 1)
             log.info("%s: přepsáno (%d segmentů, %.1f s)", rid, len(segs), tr_s)
             t = time.time()
+            (Path(a.state_dir) / "embeddings" / f"{rid}.json").unlink(missing_ok=True)  # žádný zastaralý otisk z dřívějšího běhu
             diar = diarize(local, dur) if any(s[2].strip() for s in segs) else None
             turns = diar["turns"] if diar is not None else None
             names: dict[str, str] = {}

@@ -105,7 +105,7 @@ def _split_frontmatter(text: str) -> tuple[str, str]:
 def relabel_note(text: str, old: str, new: str) -> tuple[str, list[str]]:
     """Přejmenuje mluvčího v těle poznámky (frontmatter nechá). Vrací text a řádky k ruční kontrole."""
     fm, body = _split_frontmatter(text)
-    body = body.replace(f"**{old}** (", f"**{new}** (")
+    body = re.sub(rf"(?m)^\*\*{re.escape(old)}\*\* (?=\((?:\d+:)?\d+:\d\d\):)", lambda _m: f"**{new}** ", body)
     generic = _GENERIC.fullmatch(old)
     if generic:
         n = generic.group(1)

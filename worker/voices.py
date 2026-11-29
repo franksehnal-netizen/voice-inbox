@@ -7,8 +7,9 @@
 
 Společné volby (před příkazem): --state-dir --vault --voices (výchozí hodnoty jako worker).
 Výstup: řádky `VOICES_WARN …`, poslední řádek `VOICES_OK …` (exit 0) nebo `VOICES_FAIL <důvod>` (exit 1).
-Zápisy `assign` v tomto pořadí, každý idempotentní (opakované spuštění po pádu dokončí zbytek):
+Zápisy `assign` v tomto pořadí, každý idempotentní (opakované `assign` po pádu dokončí zbytek):
 voices.json → embeddings/<rid>.json → transkript → poznámka. Zápisy jsou pod mutexem workeru.
+`rescan` po pádu dokončí `assign --label` (rescan už přejmenované mluvčí znovu nevidí).
 """
 from __future__ import annotations
 
@@ -144,7 +145,8 @@ def rediarize(it: dict, transcript: str) -> dict:
     if diar is None:
         raise Fail("diarize")
     turns, embs = diar["turns"], diar.get("embeddings") or {}
-    label_of = {spk: label for label, spk in map_labels_by_times(transcript, turns).items()}
+    claims = Counter(map_labels_by_times(transcript, turns).values())
+    label_of = {spk: label for label, spk in map_labels_by_times(transcript, turns).items() if claims[spk] == 1}
     sec = w.speech_seconds(turns)
     speakers = {}
     for spk in sorted({t["speaker"] for t in turns} | set(embs)):
@@ -166,8 +168,8 @@ def resolve_speaker(data: dict, a: argparse.Namespace, name: str, transcript: st
             raise Fail(f"bad-time: {a.at}") from e
         if spk is None or spk not in speakers:
             raise Fail("no-speaker-at")
-        if has_text and speakers[spk].get("label") is None:
-            raise Fail("no-text")  # mluvčí bez replik v přepisu
+        if speakers[spk].get("label") is None and (has_text or any(r.get("label") for r in speakers.values())):
+            raise Fail("no-text")  # mluvčí bez replik v přepisu (duch)
         return spk
     by_pos = sorted(speakers, key=lambda k: speakers[k].get("first_s", 0))
     hit = [k for k in by_pos if speakers[k].get("label") == a.label]
@@ -230,6 +232,8 @@ def cmd_assign(a: argparse.Namespace) -> str:
     rename_from = old if old != name else rec.get("orig_label")  # už přiřazeno → přejmenovat z původního návěstí
     if rename_from == name:
         rename_from = None
+    if rename_from and any(r.get("label") == rename_from for k, r in data["speakers"].items() if k != spk):
+        rename_from = None  # původní návěstí už legitimně nese jiný mluvčí (po záměně) → cizí repliky nepřepisovat
 
     voices_path = Path(a.voices)
     profiles = load_profiles(voices_path)
@@ -292,10 +296,10 @@ def cmd_rescan(a: argparse.Namespace) -> str:
         if not cands:
             continue
         taken = {r.get("label") for r in sp.values() if r.get("label")}
-        free = {n: s for n, s in profiles.items() if n not in taken}
-        if not free:
+        # náskok se počítá přes VŠECHNY profily (spec §3); obsazená jména se vyřadí až z výsledku
+        hits = {k: v for k, v in vm.match_speakers(vm.score_table(cands, profiles)).items() if v[0] not in taken}
+        if not hits:
             continue
-        hits = vm.match_speakers(vm.score_table(cands, free))
         for spk, (name, score) in sorted(hits.items(), key=lambda kv: sp[kv[0]].get("first_s", 0)):
             old = sp[spk]["label"]
             if a.dry_run:
