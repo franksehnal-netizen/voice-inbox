@@ -30,6 +30,8 @@ import tempfile
 import time
 from pathlib import Path
 
+import voice_match as vm
+
 LOCAL = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "voice_inbox"
 DEFAULTS = {
     "incoming": r"G:\My Drive\voice_inbox\incoming",
@@ -37,6 +39,7 @@ DEFAULTS = {
     "vault": r"G:\My Drive\Obsidian\Obsidian_Fanda\wiki\sources\voice",
     "wiki": r"G:\My Drive\Obsidian\Obsidian_Fanda\wiki",
     "state_dir": str(LOCAL),
+    "voices": str(LOCAL / "voices.json"),
 }
 AUDIO_RE = re.compile(r"^(\d{8}-\d{6})(-[a-z0-9]{1,8})?\.(m4a|mp4|aac|wav|mp3|webm)$")
 MIN_AGE_S = 20          # soubor musí být aspoň tak dlouho beze změny (dosync z Drive)
@@ -77,7 +80,7 @@ def _owner() -> str:
 
 SYSTEM_PROMPT = "Zpracováváš přepisy hlasových poznámek " + _owner() + """ do jeho Obsidian vaultu.
 Přepis je automatický (Whisper), může obsahovat chyby v rozpoznání – vykládej ho podle smyslu, nic nevymýšlej.
-Přepis může být rozdělený na repliky „**Mluvčí N** (čas)“ – ve shrnutí uváděj, kdo co řekl, jen když na tom záleží; mluvčí nepojmenovávej.
+Přepis může být rozdělený na repliky „**Jméno** (čas)“ nebo „**Mluvčí N** (čas)“. Repliky se jménem jsou rozpoznané podle hlasu – ve shrnutí ta jména používej; „Mluvčí N“ jsou nerozpoznaní, ty nepojmenovávej ani nehádej.
 
 Domény (pole domain):
 - ae – Acoustic Empire s.r.o. a další pracovní věci: akustické produkty (absorbéry, difuzory, BoomMount, Feel Fader),
@@ -330,6 +333,54 @@ def count_speakers(transcript: str) -> int:
     return len(set(re.findall(r"^\*\*(.+?)\*\* \((?:\d+:)?\d+:\d\d\):", transcript, re.M)))
 
 
+def load_profiles(path: Path) -> dict:
+    """Hlasové profily {jméno: [vzorky]}; chybějící soubor = {}, neplatný obsah = výjimka (zachytí volající)."""
+    if not path.exists():
+        return {}
+    data = json.loads(path.read_text("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("voices.json není objekt")
+    return data
+
+
+def recognize(rid: str, segments: list[tuple[float, float, str]], diar: dict, profiles: dict) -> dict:
+    """Obsah embeddings/<rid>.json: mluvčí s textem dostanou jméno (vm.match_speakers) nebo `Mluvčí N`; duchové label None."""
+    turns, embs = diar["turns"], diar.get("embeddings") or {}
+    order = speaker_order(segments, turns)
+    sec = speech_seconds(turns)
+    cands = {spk: embs[spk] for spk, _ in order
+             if vm.valid_emb(embs.get(spk)) and sec.get(spk, 0.0) >= vm.MIN_SPEECH_S}
+    table = vm.score_table(cands, profiles)
+    matched = vm.match_speakers(table)
+    speakers: dict[str, dict] = {}
+    parts = []
+    for i, (spk, first) in enumerate(order, 1):
+        name, score = matched.get(spk, (None, None))
+        label = name or f"Mluvčí {i}"
+        emb = embs.get(spk)
+        speakers[spk] = {"emb": emb if vm.valid_emb(emb) else None, "speech_s": round(sec.get(spk, 0.0), 1),
+                         "label": label, "orig_label": label, "score": score, "manual": False, "first_s": first}
+        others = sorted(((n, v) for n, v in table.get(spk, {}).items() if n != name), key=lambda kv: -kv[1])
+        rest = ", ".join(f"{n} {v:.2f}" for n, v in others)
+        parts.append(f"Mluvčí {i}→" + (f"{name} {score:.2f}" if name else "?") + (f" ({rest})" if rest else ""))
+    for spk in sorted({t["speaker"] for t in turns} | set(embs)):
+        if spk not in speakers:  # duch: bez textu v přepisu
+            emb = embs.get(spk)
+            speakers[spk] = {"emb": emb if vm.valid_emb(emb) else None, "speech_s": round(sec.get(spk, 0.0), 1),
+                             "label": None, "orig_label": None, "score": None, "manual": False}
+    log.info("%s: hlasy %s", rid, "; ".join(parts))
+    return {"turns": turns, "speakers": speakers}
+
+
+def load_voices(state_dir: Path, rid: str) -> list[str]:
+    """Hodnoty `voices:` z embeddings/<rid>.json; chybějící/poškozený soubor = []."""
+    try:
+        data = json.loads((state_dir / "embeddings" / f"{rid}.json").read_text("utf-8"))
+        return vm.voices_field(data["speakers"])
+    except Exception:  # noqa: BLE001
+        return []
+
+
 def find_note(vault: Path, rid: str, exclude: Path | None = None) -> Path | None:
     """Poznámka k nahrávce se hledá podle recording_id ve frontmatteru (slug a složka nejsou předem známé)."""
     t = rid_time(rid)
@@ -402,7 +453,8 @@ def summarize(transcript: str, pages: list[str], cwd: Path) -> dict | None:
     }
 
 
-def render_note(rid: str, transcript: str, duration: float, audio_rel: str, sm: dict | None, created: str) -> str:
+def render_note(rid: str, transcript: str, duration: float, audio_rel: str, sm: dict | None, created: str,
+                voices: list[str] | None = None) -> str:
     t = rid_time(rid)
     when = f"{t:%Y-%m-%d %H:%M}"
     body = transcript.strip() or "_(ticho – řeč nerozpoznána)_"
@@ -419,6 +471,8 @@ def render_note(rid: str, transcript: str, duration: float, audio_rel: str, sm: 
         tasks, tags, related = "", "voice-note, nezarazeno", ""
     n_spk = count_speakers(transcript)
     speakers = f"\nspeakers: {n_spk}" if n_spk >= 2 else ""
+    if voices:
+        speakers += f"\nvoices: {json.dumps(voices, ensure_ascii=False)}"
     return f"""---
 title: "{title}"
 type: source
@@ -463,12 +517,13 @@ def note_path(vault: Path, rid: str, sm: dict | None) -> Path:
     return path
 
 
-def write_note(vault: Path, rid: str, transcript: str, duration: float, audio_rel: str, sm: dict | None) -> Path:
+def write_note(vault: Path, rid: str, transcript: str, duration: float, audio_rel: str, sm: dict | None,
+               voices: list[str] | None = None) -> Path:
     existing = find_note(vault, rid)
     if existing:
         return existing
     path = note_path(vault, rid, sm)
-    atomic_write(path, render_note(rid, transcript, duration, audio_rel, sm, dt.date.today().isoformat()))
+    atomic_write(path, render_note(rid, transcript, duration, audio_rel, sm, dt.date.today().isoformat(), voices))
     return path
 
 
@@ -508,7 +563,7 @@ def resummarize(rid: str, it: dict, st: State, a: argparse.Namespace, pages: lis
     target = Path(it["archive"])
     rel = "voice_inbox/processed/" + target.parent.name + "/" + target.name
     new = note_path(Path(a.vault), rid, sm)
-    atomic_write(new, render_note(rid, text, it["duration"], rel, sm, created))
+    atomic_write(new, render_note(rid, text, it["duration"], rel, sm, created, load_voices(Path(a.state_dir), rid)))
     old.unlink()
     st.set(rid, note=str(new), note_status="summarized", domain=sm["domain"])
     log.info("%s: dosumarizováno → %s", rid, new)
@@ -553,7 +608,15 @@ def process(src: Path, rid: str, st: State, a: argparse.Namespace, tmpdir: Path,
             t = time.time()
             diar = diarize(local, dur) if any(s[2].strip() for s in segs) else None
             turns = diar["turns"] if diar is not None else None
-            text = speaker_text(rid, segs, turns)
+            names: dict[str, str] = {}
+            if diar is not None:  # chyba rozpoznání nikdy neblokuje poznámku → výstup kroku 1
+                try:
+                    rec = recognize(rid, segs, diar, load_profiles(Path(a.voices)))
+                    atomic_write(Path(a.state_dir) / "embeddings" / f"{rid}.json", json.dumps(rec, ensure_ascii=False))
+                    names = {spk: s["label"] for spk, s in rec["speakers"].items() if s["score"] is not None}
+                except Exception as e:  # noqa: BLE001
+                    log.warning("%s: rozpoznání hlasů selhalo, bez jmen: %s: %s", rid, type(e).__name__, str(e)[:300])
+            text = speaker_text(rid, segs, turns, names)
             speakers = count_speakers(text)
             if turns is not None:
                 log.info("%s: diarizace %d mluvčí (pyannote %d), %.1f s", rid, max(speakers, 1),
@@ -572,7 +635,7 @@ def process(src: Path, rid: str, st: State, a: argparse.Namespace, tmpdir: Path,
             sm = None
             if not note and text.strip():
                 sm = summarize(text, pages(), Path(a.state_dir))
-            note = note or write_note(Path(a.vault), rid, text, it["duration"], rel, sm)
+            note = note or write_note(Path(a.vault), rid, text, it["duration"], rel, sm, load_voices(Path(a.state_dir), rid))
             ns = "summarized" if sm else ("needs-summary" if PENDING_MARK in note.read_text("utf-8") else "done")
             st.set(rid, status="noted", note=str(note), note_status=ns, domain=sm["domain"] if sm else None)
             if ns == "needs-summary" and not it.get("summary_attempts"):

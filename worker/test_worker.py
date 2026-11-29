@@ -135,12 +135,13 @@ if sys.argv[1:] == ["unit"]:
 WIKI = Path(r"G:\My Drive\Obsidian\Obsidian_Fanda\wiki")
 
 
-def worker(*extra, env=None, incoming=None):
+def worker(*extra, env=None, incoming=None, voices=None):
     e = dict(os.environ, **{"VOICE_INBOX_FAKE_SUMMARY": "FAIL", **(env or {})})
     if e["VOICE_INBOX_FAKE_SUMMARY"] == "REAL":
         del e["VOICE_INBOX_FAKE_SUMMARY"]
     return subprocess.run([sys.executable, WORKER, "--incoming", str(incoming or INC), "--processed", str(PROC),
-                           "--vault", str(VAULT), "--wiki", str(WIKI), "--state-dir", str(STATE), *extra], env=e,
+                           "--vault", str(VAULT), "--wiki", str(WIKI), "--state-dir", str(STATE),
+                           "--voices", str(voices or ROOT / "voices_none.json"), *extra], env=e,
                           capture_output=True, text=True, stdin=subprocess.DEVNULL)
 
 
@@ -359,9 +360,9 @@ make_due(); worker(env={"VOICE_INBOX_FAKE_SUMMARY": fake_sm})  # fake_sm z testu
 t = note_of("20261129-090000").read_text("utf-8")
 check("15 diar: dosumarizace zachová repliky a speakers", state()["20261129-090000"]["note_status"] == "summarized"
       and "**Mluvčí 2** (0:04): Ve čtvrtek." in t and "\nspeakers: 2\n" in t, t)
-def worker_log(**env):  # spustí worker a vrátí, co během běhu přibylo do worker.log
+def worker_log(voices=None, **env):  # spustí worker a vrátí, co během běhu přibylo do worker.log
     lg = STATE / "worker.log"; n = len(lg.read_text("utf-8")) if lg.exists() else 0
-    worker(env=env); return lg.read_text("utf-8")[n:]
+    worker(env=env, voices=voices); return lg.read_text("utf-8")[n:]
 
 
 put(long, "20261129-090300.m4a")
@@ -397,5 +398,73 @@ saved = os.environ.pop("HF_TOKEN", None)
 check("15 diar: token z registru", bool(w.hf_token()))
 if saved is not None:
     os.environ["HF_TOKEN"] = saved
+
+# 16) rozpoznání známých hlasů (fake otisky; jen „Osoba A/B“, profily v dočasném ROOT)
+VOICES, VOICES_BAD = ROOT / "voices.json", ROOT / "voices_bad.json"
+VOICES.write_text(json.dumps({
+    "Osoba A": [{"rid": "x", "spk": "S", "emb": [1, 0, 0, 0], "speech_s": 30}],
+    "Osoba B": [{"rid": "y", "spk": "S", "emb": [0, 1, 0, 0], "speech_s": 30}]}), "utf-8")
+VOICES_BAD.write_text("{nejson", "utf-8")
+segs2 = json.dumps([[0.5, 3, "Kdy dorazí panely?"], [31, 34, "Ve čtvrtek."]])
+turns2 = [{"start": 0, "end": 30, "speaker": "SPEAKER_00"}, {"start": 30, "end": 61, "speaker": "SPEAKER_01"}]
+
+
+def diar_env(embs, extra_turns=()):
+    return {"VOICE_INBOX_FAKE_SEGMENTS": segs2,
+            "VOICE_INBOX_FAKE_DIAR": json.dumps({"turns": turns2 + list(extra_turns), "embeddings": embs})}
+
+
+def emb_of(rid):
+    p = STATE / "embeddings" / f"{rid}.json"
+    return json.loads(p.read_text("utf-8")) if p.exists() else None
+
+
+put(long, "20261129-110000.m4a")
+worker(env=diar_env({"SPEAKER_00": [1, .2, 0, 0], "SPEAKER_01": [.2, 1, 0, 0]}), voices=VOICES)
+t = note_of("20261129-110000").read_text("utf-8"); e = emb_of("20261129-110000")
+check("16 hlasy: oba rozpoznaní", "**Osoba A** (0:00): Kdy dorazí panely?\n\n**Osoba B** (0:31): Ve čtvrtek." in t
+      and '\nspeakers: 2\nvoices: ["Osoba A 0.98", "Osoba B 0.98"]\n' in t
+      and e and e["speakers"]["SPEAKER_00"]["label"] == "Osoba A" and e["speakers"]["SPEAKER_00"]["orig_label"] == "Osoba A"
+      and e["speakers"]["SPEAKER_01"]["label"] == "Osoba B" and e["speakers"]["SPEAKER_00"]["manual"] is False
+      and e["speakers"]["SPEAKER_00"]["first_s"] == 0.5 and e["turns"] == turns2, (t[:500], e))
+put(long, "20261129-110100.m4a")
+worker(env=diar_env({"SPEAKER_00": [1, .2, 0, 0], "SPEAKER_01": [0, 1, 0, 1.2]}), voices=VOICES)
+t = note_of("20261129-110100").read_text("utf-8"); e = emb_of("20261129-110100")
+check("16 hlasy: jeden nerozpoznaný", "**Osoba A** (0:00): Kdy dorazí panely?\n\n**Mluvčí 2** (0:31): Ve čtvrtek." in t
+      and 'voices: ["Osoba A 0.98", "Mluvčí 2"]\n' in t and e["speakers"]["SPEAKER_01"]["label"] == "Mluvčí 2"
+      and e["speakers"]["SPEAKER_01"]["score"] is None, (t[:500], e))
+put(long, "20261129-110150.m4a")
+lg = worker_log(voices=VOICES, **diar_env({"SPEAKER_00": [1, .2, 0, 0], "SPEAKER_01": [.2, 1, 0, 0]}))
+check("16 hlasy: log se skóre", "hlasy Mluvčí 1→Osoba A 0.98" in lg and "Mluvčí 2→Osoba B 0.98" in lg, lg)
+put(long, "20261129-110200.m4a")
+worker(env=diar_env({"SPEAKER_00": [1, .2, 0, 0], "SPEAKER_01": [.2, 1, 0, 0], "SPEAKER_02": [0, 1, 0, 0]},
+                    [{"start": 50, "end": 55, "speaker": "SPEAKER_02"}]), voices=VOICES)
+t = note_of("20261129-110200").read_text("utf-8"); e = emb_of("20261129-110200")
+sp = e["speakers"] if e else {}
+check("16 hlasy: duch", 'voices: ["Osoba A 0.98", "Osoba B 0.98"]' in t and sp["SPEAKER_01"]["label"] == "Osoba B"
+      and sp["SPEAKER_01"]["score"] is not None and sp["SPEAKER_02"]["label"] is None
+      and sp["SPEAKER_02"]["orig_label"] is None and sp["SPEAKER_02"]["score"] is None
+      and "Osoba B" not in [s["label"] for k, s in sp.items() if k != "SPEAKER_01"], (t[:500], e))
+put(long, "20261129-110300.m4a")
+worker(env={"VOICE_INBOX_FAKE_SEGMENTS": segs2, "VOICE_INBOX_FAKE_DIAR": json.dumps(
+    {"turns": [{"start": 0, "end": 61, "speaker": "SPEAKER_00"}], "embeddings": {"SPEAKER_00": [1, .2, 0, 0]}})},
+       voices=VOICES)
+t = note_of("20261129-110300").read_text("utf-8")
+check("16 hlasy: monolog", "**" not in t.split("## Přepis")[1] and "Kdy dorazí panely?\nVe čtvrtek." in t
+      and 'voices: ["Osoba A 0.98"]' in t and "speakers:" not in t, t[:500])
+put(long, "20261129-110400.m4a")
+lg = worker_log(voices=VOICES_BAD, **diar_env({"SPEAKER_00": [1, .2, 0, 0], "SPEAKER_01": [.2, 1, 0, 0]}))
+t = note_of("20261129-110400").read_text("utf-8")
+check("16 hlasy: poškozený voices.json", "**Mluvčí 1** (0:00)" in t and "**Mluvčí 2** (0:31)" in t and "voices:" not in t
+      and "rozpoznání hlasů selhalo" in lg and emb_of("20261129-110400") is None, (t[:500], lg))
+put(long, "20261129-110500.m4a")
+worker(env={"VOICE_INBOX_FAKE_SEGMENTS": segs2, "VOICE_INBOX_FAKE_DIAR": "FAIL"}, voices=VOICES)
+t = note_of("20261129-110500").read_text("utf-8")
+check("16 hlasy: diarizace selhala → bez rozpoznání", "voices:" not in t and "**" not in t.split("## Přepis")[1]
+      and emb_of("20261129-110500") is None, t[:500])
+make_due(); worker(env={"VOICE_INBOX_FAKE_SUMMARY": fake_sm}, voices=VOICES)
+t = note_of("20261129-110100").read_text("utf-8")
+check("16 hlasy: voices přežije dosumarizaci", state()["20261129-110100"]["note_status"] == "summarized"
+      and 'voices: ["Osoba A 0.98", "Mluvčí 2"]' in t, t[:600])
 
 print(f"\nSOUHRN: {sum(results)}/{len(results)} PASS")
