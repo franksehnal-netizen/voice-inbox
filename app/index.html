@@ -80,7 +80,7 @@
   .sent #dot svg { opacity: 1; }
 
   #below { height: 74px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; }
-  .recording #status, .recording #pending { display: none !important; }
+  .recording #pending { display: none !important; }
   #status { text-transform: none; letter-spacing: .02em; text-align: center; color: #efebe399; max-width: 320px; }
   #status.err { color: var(--red); }
   #pending { color: var(--cream); background: none; border: 1px solid #ff3b1f88; border-radius: 16px; padding: 7px 14px; display: none; }
@@ -114,6 +114,8 @@ const hashToken = new URLSearchParams(location.hash.slice(1)).get('t');
 if (hashToken) { localStorage.setItem('vi_token', hashToken); history.replaceState(null, '', location.pathname + location.search); }
 const token = () => localStorage.getItem('vi_token');
 const NO_TOKEN = 'Chybí token – klepni na tlačítko a vlož ho.';
+// iOS při zamčení vypne mikrofon a nahrávání ukončí – webová appka zamčená nahrávat neumí
+const REC_HINT = 'Nezamykej telefon – zamčení nahrávání ukončí.';
 
 // ---- IndexedDB ----
 let dbp;
@@ -232,33 +234,50 @@ async function start() {
     mine.chunks.push(e.data);
     putChunk({ rid: mine.rid, seq: mine.seq++, blob: e.data }).catch(() => {});
   };
-  rec.onstop = () => finish(mine);
+  const myRec = rec;
+  rec.onstop = () => {
+    // ukončení zvenku (zamčení telefonu, hovor, odebraný mikrofon) → uklidit UI, jinak časovač běží dál a appka „nahrává“
+    if (!mine.byUser) { mine.interrupted = true; endRecordingUI(); }
+    finish(mine);
+  };
   rec.onerror = (e) => setStatus('Chyba nahrávání: ' + (e.error && e.error.message), 'err');
+  stream.getAudioTracks().forEach((t) => t.addEventListener('ended', () => {
+    if (myRec.state !== 'inactive') myRec.stop(); // mikrofon vypnul systém → nahrávka končí, pošle se, co se stihlo
+  }));
   rec.start(1000);
   clearTimeout(sentTimer);
   setMode('recording');
   recBtn.setAttribute('aria-label', 'Zastavit a odeslat');
-  setStatus('');
+  setStatus(REC_HINT);
   setTimer('00:00');
   startGlow(stream);
   tick = setInterval(() => { setTimer(fmtDur(Math.floor((Date.now() - mine.t0) / 1000))); }, 250);
   try { wakeLock = await navigator.wakeLock.request('screen'); } catch (_) { /* nepodporováno */ }
 }
 
-function stop() {
-  if (rec && rec.state !== 'inactive') rec.stop(); // mikrofon se uvolní až v finish() – po posledním bloku dat
-  clearInterval(tick);
+function endRecordingUI() {
+  clearInterval(tick); tick = null;
   stopGlow();
   setMode('sending'); // timer drží délku nahrávky
+  setStatus('');
   recBtn.setAttribute('aria-label', 'Nahrávat');
   if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
 }
 
+function stop() {
+  if (cur) cur.byUser = true;
+  if (rec && rec.state !== 'inactive') rec.stop(); // mikrofon se uvolní až v finish() – po posledním bloku dat
+  endRecordingUI();
+}
+
 async function finish(r) {
+  if (r.finished) return;
+  r.finished = true;
   if (stream) stream.getTracks().forEach((t) => t.stop());
   rec = null; stream = null; cur = null;
   const blob = new Blob(r.chunks, { type: r.mime });
-  if (!blob.size) { setMode('idle'); setStatus('Prázdná nahrávka, nic se neodeslalo.', 'err'); await clearChunks(r.rid); localStorage.removeItem('vi_active'); return; }
+  const cut = r.interrupted ? 'Nahrávání přerušil telefon (zamčení?). ' : '';
+  if (!blob.size) { setMode('idle'); setStatus(cut + 'Prázdná nahrávka, nic se neodeslalo.', 'err'); await clearChunks(r.rid); localStorage.removeItem('vi_active'); return; }
   await putPending({ rid: r.rid, ext: r.ext, mime: r.mime, blob });
   await clearChunks(r.rid);
   localStorage.removeItem('vi_active');
@@ -267,6 +286,11 @@ async function finish(r) {
   clearTimeout(sentTimer);
   sentTimer = setTimeout(() => { if (mode === 'sent') setMode('idle'); }, 1000);
   await flush();
+  if (cut && !rec) {
+    // bloky po 1 s → počet bloků ≈ délka toho, co se opravdu nahrálo
+    const prev = statusEl.classList.contains('err') ? statusEl.textContent : 'Odesláno, co se stihlo.';
+    setStatus(cut + 'Uloženo ~' + fmtDur(r.chunks.length) + '. ' + prev, 'err');
+  }
 }
 
 // ---- odeslání ----
@@ -315,8 +339,8 @@ async function flush() {
     } else if (err) {
       if (!rec) { setMode('idle'); stateEl.textContent = 'Offline'; stateEl.className = 'err'; }
       setStatus('Neodesláno (' + err.message + '). Nahrávka je uložená v telefonu, zkusím znovu.', 'err');
-    } else if (okN && !rec) {
-      setStatus(''); // úspěch je tichý – čistá obrazovka
+    } else if (okN) {
+      setStatus(rec ? REC_HINT : ''); // úspěch je tichý – čistá obrazovka (při nahrávání zpět upozornění)
     }
   } finally {
     flushing = false;
@@ -344,7 +368,15 @@ async function recover() {
 recBtn.addEventListener('click', () => { if (rec) stop(); else start(); });
 pendingBtn.addEventListener('click', flush);
 window.addEventListener('online', flush);
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && !rec) flush(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible') return;
+  // návrat z pozadí: nahrávání mohl systém pozastavit nebo vypnout mikrofon bez události → ukončit a poslat
+  if (rec && (rec.state === 'paused' || (stream && stream.getAudioTracks().some((t) => t.readyState === 'ended')))) {
+    if (rec.state !== 'inactive') rec.stop();
+    return;
+  }
+  if (!rec) flush();
+});
 
 (async () => {
   setMode('idle');
